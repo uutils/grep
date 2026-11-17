@@ -11,6 +11,7 @@ use onig_sys::{
     ONIGERR_RETRY_LIMIT_IN_MATCH_OVER, OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding,
     OnigEncodingASCII, OnigEncodingUTF8,
 };
+use std::ffi::OsString;
 use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -52,10 +53,7 @@ pub struct Matcher<'a> {
 impl<'a> Matcher<'a> {
     pub fn compile(config: &'a Config<'a>) -> UResult<Self> {
         // C and POSIX use single-byte characters. Keep UTF-8 matching for other locales.
-        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-            .into_iter()
-            .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
-        let byte_locale = locale.is_some_and(|value| value == "C" || value == "POSIX");
+        let byte_locale = ctype_locale().is_some_and(|value| value == "C" || value == "POSIX");
         let encoding = regex_encoding(byte_locale);
         let mut patterns = Vec::with_capacity(config.patterns.len());
         for raw in config.patterns {
@@ -178,6 +176,14 @@ impl<'a> Matcher<'a> {
             true
         }
     }
+}
+
+/// The locale that selects the character encoding: the first non-empty one of
+/// `LC_ALL`, `LC_CTYPE` and `LANG`.
+pub fn ctype_locale() -> Option<OsString> {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
 }
 
 fn regex_encoding(byte_locale: bool) -> OnigEncoding {
