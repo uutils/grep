@@ -101,20 +101,20 @@ impl<'a> Matcher<'a> {
         let mut positions = Vec::new();
         let mut iter = MatchIter::new(&self.patterns, line, self.byte_locale)
             .map_err(|e| self.to_io_error(e))?;
-        while let Some((start, end)) = iter.next_match().map_err(|e| self.to_io_error(e))? {
+        while let Some(m) = iter.next_match().map_err(|e| self.to_io_error(e))? {
             any_seen = true;
             // Drop matches that don't span the whole line if `-x` was requested.
-            if self.config.line_regexp && !(start == 0 && end == line.len()) {
+            if self.config.line_regexp && !(m.match_start == 0 && m.end == line.len()) {
                 continue;
             }
             // Drop matches that aren't word matches if `-w` was requested.
-            if self.config.word_regexp && !self.is_word_match(line, start, end) {
+            if self.config.word_regexp && !self.is_word_match(line, m.match_start, m.end) {
                 continue;
             }
             any_selected = true;
             // Drop zero-length matches from the output.
-            if start != end {
-                positions.push((start, end));
+            if m.report_start != m.end {
+                positions.push((m.report_start, m.end));
             }
         }
 
@@ -188,6 +188,15 @@ fn regex_encoding(byte_locale: bool) -> OnigEncoding {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MatchSpan {
+    /// Start of the full regex match (before `\K`, used for `-w`/`-x` checks).
+    match_start: usize,
+    /// Start of the reported match (after `\K`, used for `-o`/highlighting).
+    report_start: usize,
+    end: usize,
+}
+
 /// Streaming k-way merge over compiled patterns
 struct MatchIter<'a> {
     cursors: Vec<Cursor<'a>>,
@@ -219,10 +228,10 @@ impl<'a> MatchIter<'a> {
         })
     }
 
-    fn next_match(&mut self) -> Result<Option<(usize, usize)>, MatchError> {
+    fn next_match(&mut self) -> Result<Option<MatchSpan>, MatchError> {
         // Discard stale pendings that fall before the last emit.
         for cursor in &mut self.cursors {
-            if matches!(cursor.pending, Some((s, _)) if s < self.last_end) {
+            if matches!(cursor.pending, Some(m) if m.match_start < self.last_end) {
                 cursor.offset = self.last_end;
                 cursor.refill()?;
             }
@@ -236,17 +245,17 @@ impl<'a> MatchIter<'a> {
             .iter()
             .enumerate()
             .filter_map(|(i, c)| c.pending.map(|p| (i, p)))
-            .min_by_key(|&(_, (s, e))| (s, std::cmp::Reverse(e)))
+            .min_by_key(|&(_, m)| (m.match_start, std::cmp::Reverse(m.end)))
             .map(|(i, _)| i);
 
         let Some(best_idx) = best_idx else {
             return Ok(None);
         };
 
-        let (start, end) = self.cursors[best_idx].pending.unwrap();
+        let span = self.cursors[best_idx].pending.unwrap();
         self.cursors[best_idx].refill()?;
-        self.last_end = end;
-        Ok(Some((start, end)))
+        self.last_end = span.end;
+        Ok(Some(span))
     }
 }
 
@@ -258,7 +267,7 @@ struct Cursor<'a> {
     offset: usize,
     /// Pre-fetched next match for this pattern.
     /// `None` once the pattern is exhausted.
-    pending: Option<(usize, usize)>,
+    pending: Option<MatchSpan>,
 }
 
 impl Cursor<'_> {
@@ -267,26 +276,25 @@ impl Cursor<'_> {
             self.pending = None;
             return Ok(());
         }
-        let Some((start, leftmost_end)) = self.pattern.search_leftmost(self.line, self.offset)?
-        else {
+        let Some(mut span) = self.pattern.search_leftmost(self.line, self.offset)? else {
             self.pending = None;
             return Ok(());
         };
-        let end = self
+        (span.report_start, span.end) = self
             .pattern
-            .longest_end_at(self.line, start)?
-            .unwrap_or(leftmost_end);
+            .longest_end_at(self.line, span.match_start)?
+            .unwrap_or((span.report_start, span.end));
         // Advance the next search past the match we just found.
         // Zero-length matches advance past one character to avoid spinning
         // forever. In a byte locale, every byte is a character.
-        self.offset = if end > start {
-            end
+        self.offset = if span.end > span.match_start {
+            span.end
         } else if self.byte_locale {
-            start + 1
+            span.match_start + 1
         } else {
-            start + utf8_char_step(self.line, start)
+            span.match_start + utf8_char_step(self.line, span.match_start)
         };
-        self.pending = Some((start, end));
+        self.pending = Some(span);
         Ok(())
     }
 }
@@ -470,23 +478,29 @@ impl CompiledPattern {
     }
 
     /// Find the leftmost match starting at or after `offset`.
-    fn search_leftmost(
-        &self,
-        line: &[u8],
-        offset: usize,
-    ) -> Result<Option<(usize, usize)>, MatchError> {
+    fn search_leftmost(&self, line: &[u8], offset: usize) -> Result<Option<MatchSpan>, MatchError> {
         let mut region = Region::new();
-        let res = self.leftmost.search(line, offset, Some(&mut region))?;
-        Ok(res.and(region.pos(0)))
+        let match_start = self.leftmost.search(line, offset, Some(&mut region))?;
+        Ok(match_start
+            .zip(region.pos(0))
+            .map(|(match_start, (report_start, end))| MatchSpan {
+                match_start,
+                report_start,
+                end,
+            }))
     }
 
-    /// Given a known leftmost start `start`, return the longest extent
-    /// of a match anchored exactly there = POSIX leftmost-longest end.
-    fn longest_end_at(&self, line: &[u8], start: usize) -> Result<Option<usize>, MatchError> {
+    /// Given a known leftmost start `match_start`, return the longest extent's
+    /// reported `(report_start, end)` anchored exactly there = POSIX leftmost-longest end.
+    fn longest_end_at(
+        &self,
+        line: &[u8],
+        match_start: usize,
+    ) -> Result<Option<(usize, usize)>, MatchError> {
         let mut region = Region::new();
         self.longest_anchored
-            .match_at(line, start, Some(&mut region))?;
-        Ok(region.pos(0).map(|(_, end)| end))
+            .match_at(line, match_start, Some(&mut region))?;
+        Ok(region.pos(0))
     }
 
     /// True if any match exists in `line` (including zero-length).
