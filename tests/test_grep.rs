@@ -94,6 +94,55 @@ fn ere_invalid_pattern_is_error() {
         .stderr_contains("invalid pattern");
 }
 
+#[rstest]
+#[case::star("jo$*", "jo\njon\nx\n", "jo\njon\n")]
+#[case::only_star("q$*", "q\nqa\nx\n", "q\nqa\n")]
+#[case::plus("jo$+", "jo\njon\n", "jo\n")]
+#[case::interval_from_zero("jo${0,2}", "jo\njon\n", "jo\njon\n")]
+#[case::interval_from_one("jo${1,2}", "jo\njon\n", "jo\n")]
+#[case::several("jo$+*", "jo\njon\n", "jo\njon\n")]
+#[case::caret_inside("k^*m", "km\nk\n", "km\n")]
+#[case::escaped(r"\$*m", "$$m\nm\nk\n", "$$m\nm\n")]
+#[case::bracket("k[$*]", "k$\nk*\nk\n", "k$\nk*\n")]
+#[case::reversed_bounds("^{4,3}k", "{4,3}k\nk\n", "{4,3}k\n")]
+fn ere_repeat_after_anchor(#[case] pattern: &str, #[case] input: &str, #[case] expected: &str) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", pattern])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn ere_repeat_after_anchor_keeps_group_numbers() {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", r"q$*(a)\1"])
+        .pipe_in("qa\n")
+        .fails_with_code(1)
+        .no_output();
+}
+
+#[rstest]
+// The anchor is optional, so it does not matter where `jo` is.
+#[case::star("^*jo", "*", "jo\nxjo\n")]
+#[case::plus("(^+jo)", "+", "jo\n")]
+#[case::interval("^{2}jo", "{...}", "jo\n")]
+#[case::dollar("$?jo", "?", "jo\nxjo\n")]
+#[case::alternative("z|*jo", "*", "jo\nxjo\n")]
+#[case::group("(+jo)", "+", "jo\nxjo\n")]
+fn ere_repeat_at_start_is_ignored(
+    #[case] pattern: &str,
+    #[case] operator: &str,
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", pattern])
+        .pipe_in("jo\nxjo\nk\n")
+        .succeeds()
+        .stdout_is(expected)
+        .stderr_contains(format!(": warning: {operator} at start of expression\n"));
+}
+
 #[test]
 fn ere_unmatched_close_paren_is_literal() {
     let (_s, mut c) = ucmd();
