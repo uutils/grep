@@ -11,6 +11,7 @@ use onig_sys::{
     ONIGERR_RETRY_LIMIT_IN_MATCH_OVER, OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding,
     OnigEncodingASCII, OnigEncodingUTF8,
 };
+use std::borrow::Cow;
 use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -389,16 +390,17 @@ impl CompiledPattern {
             ));
         }
 
+        let pattern = normalize_empty_intervals(pattern, config.regex_mode);
+        let mut pattern = pattern.as_ref();
+
         let mut normalized_pattern = None;
-        let pattern = if config.regex_mode == RegexMode::Extended {
+        if config.regex_mode == RegexMode::Extended {
             if let Some((op, rest)) = strip_leading_repeat_operator(pattern) {
                 show_warning!("{op} at start of expression");
                 normalized_pattern = Some(rest.to_string());
             }
-            normalized_pattern.as_deref().unwrap_or(pattern)
-        } else {
-            pattern
-        };
+            pattern = normalized_pattern.as_deref().unwrap_or(pattern);
+        }
 
         let null_data_normalized = if config.null_data {
             Some(normalize_null_data_dollar(pattern, config.regex_mode))
@@ -653,6 +655,48 @@ fn onig_error_message(code: i32, info: *const onig_sys::OnigErrorInfo) -> String
     // SAFETY: `buff` has Oniguruma's max message size; `info` is only read when set.
     let len = unsafe { onig_sys::onig_error_code_to_str(buff.as_mut_ptr(), code, info) };
     String::from_utf8_lossy(&buff[..len as usize]).into_owned()
+}
+
+/// GNU grep treats an interval with neither bound (`\{,\}` in BRE, `{,}` in ERE)
+/// as `{0,}`. Oniguruma requires at least one bound, so rewrite unescaped,
+/// out-of-bracket empty-bound intervals to `{0,}` before compilation.
+fn normalize_empty_intervals(pattern: &str, mode: RegexMode) -> Cow<'_, str> {
+    let needle = match mode {
+        RegexMode::Basic => "\\{,\\}",
+        RegexMode::Extended => "{,}",
+        RegexMode::Fixed | RegexMode::Perl => return Cow::Borrowed(pattern),
+    };
+    if !pattern.contains(needle) {
+        return Cow::Borrowed(pattern);
+    }
+
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len() + 4);
+    // Start of the part of `pattern` not copied to `out` yet. Only ASCII bytes
+    // are inspected, so every index used to slice `pattern` is a char boundary.
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => i = scan_bracket(bytes, i + 1).1,
+            b'\\' if mode == RegexMode::Basic && bytes[i..].starts_with(b"\\{,\\}") => {
+                out.push_str(&pattern[copied..i]);
+                out.push_str("\\{0,\\}");
+                i += 5;
+                copied = i;
+            }
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'{' if mode == RegexMode::Extended && bytes[i..].starts_with(b"{,}") => {
+                out.push_str(&pattern[copied..i]);
+                out.push_str("{0,}");
+                i += 3;
+                copied = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&pattern[copied..]);
+    Cow::Owned(out)
 }
 
 fn strip_leading_repeat_operator(pattern: &str) -> Option<(&'static str, &str)> {
@@ -962,6 +1006,37 @@ mod tests {
         assert_eq!(lit("abc", true, RegexMode::Basic), None);
         assert_eq!(lit("café", false, RegexMode::Fixed), None); // non-ASCII
         assert_eq!(lit("naïve", false, RegexMode::Basic), None);
+    }
+
+    #[test]
+    fn normalizes_empty_bound_intervals_outside_brackets_and_escapes() {
+        use super::normalize_empty_intervals;
+
+        assert_eq!(
+            normalize_empty_intervals(r"a\{,\}", RegexMode::Basic),
+            r"a\{0,\}"
+        );
+        assert_eq!(
+            normalize_empty_intervals(r"a\\{,\}", RegexMode::Basic),
+            r"a\\{,\}"
+        );
+        assert_eq!(
+            normalize_empty_intervals(r"[a\{,\}]", RegexMode::Basic),
+            r"[a\{,\}]"
+        );
+        assert_eq!(
+            normalize_empty_intervals("a{,}", RegexMode::Extended),
+            "a{0,}"
+        );
+        assert_eq!(
+            normalize_empty_intervals(r"a\{,\}", RegexMode::Extended),
+            r"a\{,\}"
+        );
+        assert_eq!(
+            normalize_empty_intervals("[{,}]", RegexMode::Extended),
+            "[{,}]"
+        );
+        assert_eq!(normalize_empty_intervals("a{,}", RegexMode::Perl), "a{,}");
     }
 
     #[test]
