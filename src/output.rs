@@ -94,27 +94,43 @@ impl<'a> OutputWriter<'a> {
             view.line.is_empty(),
         )?;
 
+        let colors = &self.config.color_config;
+        let match_color = colors.matched_selected;
+        let swap = self.config.invert_match && colors.reverse_video;
+        let line_color = if view.is_match ^ swap {
+            colors.selected_line
+        } else {
+            colors.context_line
+        };
+        let has_line_color = self.config.use_color && !line_color.is_empty();
+
         let mut last_end = 0;
 
-        if self.config.use_color && view.is_match && !view.match_positions.is_empty() {
+        if self.config.use_color && view.is_match && !match_color.is_empty() {
             for &(start, end) in view.match_positions {
-                if start > last_end {
-                    self.out.write_all(&view.line[last_end..start])?;
+                if start == end {
+                    continue; // Skip zero-length matches
                 }
-                if start < end {
-                    let match_bytes = &view.line[start..end];
-                    self.write_colored_bytes(
-                        self.config.color_config.matched_selected,
-                        match_bytes,
-                    )?;
+                // The end of the match color also ends the line color.
+                if has_line_color {
+                    self.write_colored_prefix(line_color)?;
                 }
+                self.out.write_all(&view.line[last_end..start])?;
+                self.write_colored_bytes(match_color, &view.line[start..end])?;
                 last_end = end;
             }
         }
 
-        if last_end < view.line.len() {
-            self.out.write_all(&view.line[last_end..])?;
+        // Like GNU grep, leave a trailing CR outside of the line color.
+        let rest = &view.line[last_end..];
+        let (rest, cr) = match rest.strip_suffix(b"\r") {
+            Some(text) if has_line_color => (text, &b"\r"[..]),
+            _ => (rest, &b""[..]),
+        };
+        if !rest.is_empty() {
+            self.write_colored_bytes(line_color, rest)?;
         }
+        self.out.write_all(cr)?;
 
         self.write_terminator()?;
         self.maybe_flush()

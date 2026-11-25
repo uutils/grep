@@ -1699,6 +1699,65 @@ fn grep_colors_env_overrides() {
         .stdout_contains("\x1b[34m\x1b[K1\x1b[m\x1b[K");
 }
 
+#[rstest]
+#[case::selected_and_context(
+    "sl=1:cx=2",
+    &["-A1", "foo"],
+    "foo bar\nbaz\n",
+    "\x1b[1m\x1b[K\x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\x1b[1m\x1b[K bar\x1b[m\x1b[K\n\
+     \x1b[2m\x1b[Kbaz\x1b[m\x1b[K\n",
+)]
+#[case::text_around_match(
+    "sl=1",
+    &["foo"],
+    "a foo b\n",
+    "\x1b[1m\x1b[Ka \x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\x1b[1m\x1b[K b\x1b[m\x1b[K\n",
+)]
+#[case::line_ends_with_match(
+    "sl=1",
+    &["foo"],
+    "a foo\n",
+    "\x1b[1m\x1b[Ka \x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\n",
+)]
+#[case::empty_context_line(
+    "cx=2",
+    &["-A2", "foo"],
+    "foo\n\nbaz\n",
+    "\x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\n\n\x1b[2m\x1b[Kbaz\x1b[m\x1b[K\n",
+)]
+#[case::empty_match_color("sl=1:mt=", &["foo"], "a foo b\n", "\x1b[1m\x1b[Ka foo b\x1b[m\x1b[K\n")]
+#[case::inverted("sl=1:cx=2", &["-v", "baz"], "foo\nbaz\n", "\x1b[1m\x1b[Kfoo\x1b[m\x1b[K\n")]
+#[case::inverted_rv("sl=1:cx=2:rv", &["-v", "baz"], "foo\nbaz\n", "\x1b[2m\x1b[Kfoo\x1b[m\x1b[K\n")]
+#[case::only_matching("sl=1", &["-o", "foo"], "foo bar\n", "\x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\n")]
+fn grep_colors_selected_and_context_line(
+    #[case] colors: &str,
+    #[case] args: &[&str],
+    #[case] input: &str,
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.env("GREP_COLORS", colors)
+        .arg("--color=always")
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+// On Windows the CR is stripped with the line ending.
+#[cfg(not(windows))]
+#[test]
+fn grep_colors_leave_trailing_cr_uncolored() {
+    let (_s, mut c) = ucmd();
+    c.env("GREP_COLORS", "sl=1")
+        .args(&["--color=always", "foo"])
+        .pipe_in("a foo b\r\n")
+        .succeeds()
+        .stdout_only(
+            "\x1b[1m\x1b[Ka \x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\x1b[1m\x1b[K b\x1b[m\x1b[K\r\n",
+        );
+}
+
 #[test]
 fn grep_colors_env_stops_at_malformed_value() {
     let (_s, mut c) = ucmd();
