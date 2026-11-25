@@ -391,16 +391,9 @@ impl CompiledPattern {
             ));
         }
 
-        let mut normalized_pattern = None;
-        let pattern = if config.regex_mode == RegexMode::Extended {
-            if let Some((op, rest)) = strip_leading_repeat_operator(pattern) {
-                show_warning!("{op} at start of expression");
-                normalized_pattern = Some(rest.to_string());
-            }
-            normalized_pattern.as_deref().unwrap_or(pattern)
-        } else {
-            pattern
-        };
+        let repeats_normalized =
+            (config.regex_mode == RegexMode::Extended).then(|| normalize_ere_repeats(pattern));
+        let pattern = repeats_normalized.as_deref().unwrap_or(pattern);
 
         let null_data_normalized = if config.null_data {
             Some(normalize_null_data_dollar(pattern, config.regex_mode))
@@ -657,23 +650,86 @@ fn onig_error_message(code: i32, info: *const onig_sys::OnigErrorInfo) -> String
     String::from_utf8_lossy(&buff[..len as usize]).into_owned()
 }
 
-fn strip_leading_repeat_operator(pattern: &str) -> Option<(&'static str, &str)> {
-    match pattern.as_bytes().first()? {
-        b'?' => Some(("?", &pattern[1..])),
-        b'*' => Some(("*", &pattern[1..])),
-        b'+' => Some(("+", &pattern[1..])),
-        b'{' => strip_leading_interval_repeat(pattern).map(|rest| ("{...}", rest)),
-        _ => None,
-    }
+struct RepeatOperator {
+    name: &'static str,
+    allows_zero: bool,
 }
 
-fn strip_leading_interval_repeat(pattern: &str) -> Option<&str> {
-    let close = pattern.as_bytes().iter().position(|&b| b == b'}')?;
-    let body = &pattern[1..close];
-    let is_interval = !body.is_empty()
-        && body.bytes().all(|b| b.is_ascii_digit() || b == b',')
+/// Split a repeat operator off the start of `pattern`.
+fn strip_repeat_operator(pattern: &str) -> Option<(RepeatOperator, &str)> {
+    let (name, allows_zero, len) = match pattern.as_bytes().first()? {
+        b'?' => ("?", true, 1),
+        b'*' => ("*", true, 1),
+        b'+' => ("+", false, 1),
+        b'{' => {
+            let body = &pattern[1..pattern.find('}')?];
+            ("{...}", interval_minimum(body)? == 0, body.len() + 2)
+        }
+        _ => return None,
+    };
+    Some((RepeatOperator { name, allows_zero }, &pattern[len..]))
+}
+
+/// The minimum of the interval `{body}`, or `None` if it is not a valid one.
+fn interval_minimum(body: &str) -> Option<u32> {
+    let is_interval = body.bytes().all(|b| b.is_ascii_digit() || b == b',')
         && body.bytes().any(|b| b.is_ascii_digit());
-    is_interval.then_some(&pattern[close + 1..])
+    if !is_interval {
+        return None;
+    }
+    let (minimum, maximum) = body.split_once(',').unwrap_or((body, body));
+    let minimum = if minimum.is_empty() {
+        0
+    } else {
+        minimum.parse().ok()?
+    };
+    (maximum.is_empty() || minimum <= maximum.parse().ok()?).then_some(minimum)
+}
+
+/// Remove the repeat operators that have nothing to repeat, as Oniguruma rejects
+/// them. GNU grep ignores them at the start of an expression, with a warning.
+/// After `^` or `$`, they make the anchor optional if they allow zero repetitions.
+fn normalize_ere_repeats(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    let mut at_start = true;
+    let mut anchor = None;
+    loop {
+        while (at_start || anchor.is_some())
+            && let Some((operator, tail)) = strip_repeat_operator(rest)
+        {
+            if at_start {
+                show_warning!("{} at start of expression", operator.name);
+            }
+            if operator.allows_zero {
+                anchor = anchor.and(Some(""));
+            }
+            rest = tail;
+        }
+        let after_anchor = anchor.is_some();
+        out.push_str(anchor.take().unwrap_or_default());
+
+        let Some(c) = rest.chars().next() else {
+            return out;
+        };
+        let token_len = match c {
+            '[' => scan_bracket(rest.as_bytes(), 1).1,
+            '\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+            _ => c.len_utf8(),
+        };
+        let (token, tail) = rest.split_at(token_len);
+        rest = tail;
+        match c {
+            '^' | '$' => {
+                anchor = Some(token);
+                continue;
+            }
+            // Not an interval, so it is a literal.
+            '{' if at_start || after_anchor => out.push_str("\\{"),
+            _ => out.push_str(token),
+        }
+        at_start = matches!(c, '(' | '|');
+    }
 }
 
 /// Whether the extended `pattern` has an empty interval `{}` after something it
