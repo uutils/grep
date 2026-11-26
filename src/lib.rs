@@ -176,7 +176,15 @@ fn read_pattern_file(path: &OsStr) -> UResult<String> {
 #[uucore::main(no_signals)]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let args = expand_num_shorthand(args);
-    let matches = uucore::clap_localization::handle_clap_result_with_exit_code(uu_app(), args, 2)?;
+    // uucore exits with 1 on an invalid or missing option value, whatever code it is given.
+    let matches = uucore::clap_localization::handle_clap_result_with_exit_code(uu_app(), args, 2)
+        .map_err(|e| {
+        if e.code() == 0 {
+            e
+        } else {
+            USimpleError::new(2, "")
+        }
+    })?;
 
     // GNU grep ignores a malformed legacy match color without a warning.
     let grep_color = std::env::var("GREP_COLOR")
