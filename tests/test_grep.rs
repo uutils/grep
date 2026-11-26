@@ -341,6 +341,53 @@ fn bre_leading_star_is_literal() {
 }
 
 #[test]
+fn pcre_rejects_range_starting_with_a_character_type() {
+    let (_s, mut c) = ucmd();
+    c.args(&["-P", r"[\d-z]"]).fails_with_code(2).no_stdout();
+}
+
+#[test]
+fn bre_anchors_are_literal_away_from_the_edges() {
+    let (_s, mut c) = ucmd();
+    c.args(&["a$b"])
+        .pipe_in("a$b\nab\n")
+        .succeeds()
+        .stdout_only("a$b\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["x^2"])
+        .pipe_in("x^2\nx2\n")
+        .succeeds()
+        .stdout_only("x^2\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "x^2"])
+        .pipe_in("x^2\0x2\0")
+        .succeeds()
+        .stdout_only("x^2\0");
+
+    // -E has no such rule: `$` is an anchor anywhere.
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", "a$b"])
+        .pipe_in("a$b\nab\n")
+        .fails_with_code(1)
+        .no_output();
+
+    // Still anchors at the edges of the pattern, of a group and of an alternative.
+    let (_s, mut c) = ucmd();
+    c.args(&["^a\\(b$\\)"])
+        .pipe_in("ab\nxab\nabc\n")
+        .succeeds()
+        .stdout_only("ab\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["a$\\|b"])
+        .pipe_in("xa\na$\nab\nb\n")
+        .succeeds()
+        .stdout_only("xa\nab\nb\n");
+}
+
+#[test]
 fn fixed_string_is_literal() {
     // Metacharacters are not interpreted.
     let (_s, mut c) = ucmd();
