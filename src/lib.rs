@@ -21,6 +21,7 @@ use clap::{Arg, ArgAction, Command, ValueEnum};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Read};
+use std::num::IntErrorKind;
 use std::path::Path;
 use uucore::error::{ExitCode, UError, UResult, USimpleError, strip_errno};
 use uucore::show_warning;
@@ -531,6 +532,32 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     searcher.finish()
 }
 
+/// Parse a count as GNU grep does: leading blanks and a sign are allowed, and
+/// a number that is too large is as good as the largest one.
+fn parse_count(s: &str) -> Option<i64> {
+    match s.trim_ascii_start().parse() {
+        Ok(n) => Some(n),
+        Err(e) => match e.kind() {
+            IntErrorKind::PosOverflow => Some(i64::MAX),
+            IntErrorKind::NegOverflow => Some(i64::MIN),
+            _ => None,
+        },
+    }
+}
+
+/// A negative count means no limit.
+fn parse_max_count(s: &str) -> Result<u64, &'static str> {
+    let count = parse_count(s).ok_or("invalid max count")?;
+    Ok(count.try_into().unwrap_or(u64::MAX))
+}
+
+fn parse_context_count(s: &str) -> Result<usize, &'static str> {
+    match parse_count(s) {
+        Some(count) if count >= 0 => Ok(count.try_into().unwrap_or(usize::MAX)),
+        _ => Err("invalid context length argument"),
+    }
+}
+
 pub fn uu_app() -> Command {
     Command::new("grep")
         .version(env!("CARGO_PKG_VERSION"))
@@ -672,7 +699,8 @@ pub fn uu_app() -> Command {
                 .long("max-count")
                 .value_name("NUM")
                 .help("stop after NUM selected lines")
-                .value_parser(clap::value_parser!(u64)),
+                .allow_hyphen_values(true)
+                .value_parser(parse_max_count),
         )
         .arg(
             Arg::new("byte_offset")
@@ -858,7 +886,8 @@ pub fn uu_app() -> Command {
                 .long("before-context")
                 .value_name("NUM")
                 .help("print NUM lines of leading context")
-                .value_parser(clap::value_parser!(usize)),
+                .allow_hyphen_values(true)
+                .value_parser(parse_context_count),
         )
         .arg(
             Arg::new("after_context")
@@ -866,7 +895,8 @@ pub fn uu_app() -> Command {
                 .long("after-context")
                 .value_name("NUM")
                 .help("print NUM lines of trailing context")
-                .value_parser(clap::value_parser!(usize)),
+                .allow_hyphen_values(true)
+                .value_parser(parse_context_count),
         )
         .arg(
             Arg::new("context")
@@ -874,7 +904,8 @@ pub fn uu_app() -> Command {
                 .long("context")
                 .value_name("NUM")
                 .help("print NUM lines of output context")
-                .value_parser(clap::value_parser!(usize)),
+                .allow_hyphen_values(true)
+                .value_parser(parse_context_count),
         )
         .arg(
             Arg::new("group_separator")

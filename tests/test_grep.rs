@@ -673,6 +673,52 @@ fn max_count() {
         .stdout_only("1\n");
 }
 
+#[rstest]
+#[case::negative(&["-m", "-1"], "x1\nx2\n")]
+#[case::negative_long(&["--max-count=-3"], "x1\nx2\n")]
+#[case::huge(&["-m", "123456789012345678901234"], "x1\nx2\n")]
+#[case::huge_negative(&["-m", "-123456789012345678901234"], "x1\nx2\n")]
+#[case::blanks_and_plus(&["-m", "  +1"], "x1\n")]
+#[case::context_blanks(&["-m1", "-A", "  1"], "x1\na\n")]
+#[case::context_plus(&["-m1", "-A", "+1"], "x1\na\n")]
+#[case::context_huge(&["-m1", "-C", "123456789012345678901234"], "b\nx1\na\nx2\n")]
+fn lenient_count_values(#[case] args: &[&str], #[case] expected: &str) {
+    let (_s, mut c) = ucmd();
+    c.args(args)
+        .arg("x")
+        .pipe_in("b\nx1\na\nx2\n")
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn negative_zero_max_count_selects_nothing() {
+    let (_s, mut c) = ucmd();
+    c.args(&["-m", "-0", "x"]).fails_with_code(1).no_output();
+}
+
+#[test]
+fn rejects_invalid_count_values() {
+    for bad in ["2 ", "   ", "-", "-abc", "+", "+-1", "abc", "+abc"] {
+        let (_s, mut c) = ucmd();
+        c.args(&["-m", bad, "x"])
+            .fails_with_code(2)
+            .stderr_contains("invalid max count");
+    }
+
+    for bad in ["-1", "   ", "+", "abc", "+abc"] {
+        let (_s, mut c) = ucmd();
+        c.args(&["-A", bad, "x"])
+            .fails_with_code(2)
+            .stderr_contains("invalid context length argument");
+    }
+
+    for option in ["-m", "-A"] {
+        let (_s, mut c) = ucmd();
+        c.args(&[option, "", "x"]).fails_with_code(2);
+    }
+}
+
 #[test]
 fn pattern_sources() {
     // Positional.
