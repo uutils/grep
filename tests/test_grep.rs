@@ -418,6 +418,18 @@ fn perl_keep_with_word_and_line_regexp() {
         .pipe_in("xfoo bar\n")
         .fails_with_code(1)
         .no_output();
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-xP", r"key=\K.*"])
+        .pipe_in("pre key=value\n")
+        .fails_with_code(1)
+        .no_output();
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-oP", r"a\K"])
+        .pipe_in("aba\n")
+        .succeeds()
+        .no_output();
 }
 
 #[test]
