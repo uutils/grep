@@ -2744,3 +2744,60 @@ fn diagnostics_follow_earlier_output() {
         "a.txt:foo a\ngrep: bin.dat: binary file matches\ngrep: missing.txt: No such file or directory\nb.txt:foo b\n"
     );
 }
+
+#[test]
+fn collating_symbols_in_brackets() {
+    for mode in ["-G", "-E"] {
+        let (_s, mut c) = ucmd();
+        c.args(&[mode, "[[.q.]x]"])
+            .pipe_in("q\nx\nz\n")
+            .succeeds()
+            .stdout_only("q\nx\n");
+
+        let (_s, mut c) = ucmd();
+        c.args(&[mode, "[[.a.]-[.c.]]"])
+            .pipe_in("a\nb\nc\nd\n")
+            .succeeds()
+            .stdout_only("a\nb\nc\n");
+
+        let (_s, mut c) = ucmd();
+        c.args(&[mode, "[[.-.]]"])
+            .pipe_in("a-b\nab\n")
+            .succeeds()
+            .stdout_only("a-b\n");
+
+        let (_s, mut c) = ucmd();
+        c.args(&[mode, "[^[:alnum:][.-.]_]"])
+            .pipe_in("a\n-\n_\n+\n")
+            .succeeds()
+            .stdout_only("+\n");
+
+        let (_s, mut c) = ucmd();
+        c.args(&[mode, "[[.tab.]]"])
+            .pipe_in("t\n")
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("Invalid collation character");
+
+        let (_s, mut c) = ucmd();
+        c.args(&[mode, "[[.space.]]"])
+            .pipe_in("s\n")
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("Invalid collation character");
+
+        let (_s, mut c) = ucmd();
+        c.args(&[mode, "[[.a]"])
+            .pipe_in("a\n")
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("Unmatched [, [^, [:, [., or [=");
+    }
+
+    // -F treats collating symbol syntax literally
+    let (_s, mut c) = ucmd();
+    c.args(&["-F", "[[.space.]]"])
+        .pipe_in("[[.space.]]\nspace\n")
+        .succeeds()
+        .stdout_only("[[.space.]]\n");
+}
