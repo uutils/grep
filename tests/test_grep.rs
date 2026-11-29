@@ -2720,4 +2720,17 @@ fn dereference_recursive_reads_special_files() {
     c.args(&["-r", "grep", "tree"])
         .succeeds()
         .stdout_only("tree/a.txt:grep me\n");
+
+    // -r with -D read also opens the socket.
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.args(&["-r", "-D", "read", "grep", "tree"])
+        .fails_with_code(2)
+        .stdout_is("tree/a.txt:grep me\n")
+        .stderr_contains("tree/sock");
+
+    // -R with -D skip skips the socket.
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.args(&["-R", "-D", "skip", "grep", "tree"])
+        .succeeds()
+        .stdout_only("tree/a.txt:grep me\n");
 }
