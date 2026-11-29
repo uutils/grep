@@ -89,9 +89,9 @@ fn ere_metacharacters(#[case] args: &[&str], #[case] input: &str, #[case] expect
 #[test]
 fn ere_invalid_pattern_is_error() {
     let (_s, mut c) = ucmd();
-    c.args(&["-E", "["])
+    c.args(&["-E", "[a"])
         .fails_with_code(2)
-        .stderr_contains("invalid pattern");
+        .stderr_contains("Unmatched [, [^, [:, [., or [=");
 }
 
 #[test]
@@ -539,6 +539,87 @@ fn longest_match_semantics() {
         .stdout_only("\"x\"\n\"y\"\n");
 }
 
+// The input has one character per line; `expected` lists the ones that match.
+#[rstest]
+#[case::letter("[[.q.]x]", "qx")]
+#[case::range("[[.x.]-[.z.]]", "xz")]
+#[case::hyphen("[[.-.]]", "-")]
+#[case::hyphen_in_the_middle("[q[.-.]x]", "qx-")]
+#[case::hyphen_starts_range("[z[.-.]-0]", "z-.0")]
+#[case::hyphen_ends_range("[+-[.-.]]", "-+")]
+#[case::hyphen_after_class("[^[:alnum:][.-.]_]", r"^][\+.")]
+#[case::caret("[[.^.]]", "^")]
+#[case::caret_negated("[^[.^.][:alnum:]]", r"-][\_+.")]
+#[case::caret_and_hyphen("[[.-.]^]", "-^")]
+#[case::closing_bracket("[[.].]]", "]")]
+#[case::closing_bracket_negated("[^[.].][:alnum:]]", r"-^[\_+.")]
+#[case::closing_bracket_twice("[][.].]]", "]")]
+#[case::closing_bracket_ends_range("[X-[.].]]", r"][\")]
+#[case::after_closing_bracket("[]q[.x.]]", "qx]")]
+#[case::opening_bracket("[[.[.]]", "[")]
+#[case::backslash(r"[[.\.]]", r"\")]
+#[case::literal_backslash(r"[\[.q.]]", r"q\")]
+#[case::dot("[[...]]", ".")]
+fn collating_symbols_in_brackets(
+    #[values("-G", "-E")] mode: &str,
+    #[case] pattern: &str,
+    #[case] expected: &str,
+) {
+    let one_per_line =
+        |characters: &str| -> String { characters.chars().flat_map(|c| [c, '\n']).collect() };
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, pattern])
+        .pipe_in(one_per_line(r"qxz-^][\_+.0"))
+        .succeeds()
+        .stdout_only(one_per_line(expected));
+}
+
+#[rstest]
+// `[[.[.]:alpha:]` is a bracket expression, followed by a literal `]`.
+#[case::not_a_class(&["[[.[.]:alpha:]]"], "p]\nq]\n", "p]\n")]
+#[case::literal_after(&["[[.q.]]]"], "q]\nq\n", "q]\n")]
+#[case::escaped_bracket(&[r"\[[.q.]"], "[q\nq\n", "[q\n")]
+#[case::multibyte(&["[[.é.]]"], "é\ne\n", "é\n")]
+#[case::multibyte_range(&["[[.é.]-ë]"], "ê\ne\n", "ê\n")]
+#[case::fixed(&["-F", "[[.tab.]]"], "[[.tab.]]\ntab\n", "[[.tab.]]\n")]
+#[case::null_data(&["-z", "^[[.q.]$]$"], "$\0x\0q\0q\n\0", "$\0q\0")]
+fn collating_symbols_context(#[case] args: &[&str], #[case] input: &str, #[case] expected: &str) {
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "en_US.UTF-8")
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn collating_symbol_error_shows_the_original_pattern() {
+    let (_s, mut c) = ucmd();
+    c.args(&[r"[[.-.]]\("])
+        .fails_with_code(2)
+        .stderr_contains(r#""[[.-.]]\(""#);
+}
+
+#[rstest]
+#[case::name("[[.tab.]]", "Invalid collation character")]
+#[case::empty("[[..]]", "Invalid collation character")]
+#[case::multibyte_in_c_locale("[[.é.]]", "Invalid collation character")]
+#[case::unclosed("[[.q]", "Unmatched [, [^, [:, [., or [=")]
+#[case::unclosed_bracket("[[.q.]", "Unmatched [, [^, [:, [., or [=")]
+#[case::reversed_range("[x-[.q.]]", "Invalid range end")]
+fn invalid_collating_symbol_is_error(
+    #[values("-G", "-E")] mode: &str,
+    #[case] pattern: &str,
+    #[case] message: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C")
+        .args(&[mode, pattern])
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains(format!(": {message}\n"));
+}
+
 #[test]
 fn ignore_case_and_override() {
     let input = "Hello\nhELLO\nHELLO\nworld\n";
@@ -652,9 +733,9 @@ fn max_count() {
         .stderr_contains("grep: missing:");
 
     let (_s, mut c) = ucmd();
-    c.args(&["-m", "0", "-e", "["])
+    c.args(&["-m", "0", "-e", "[a"])
         .fails_with_code(2)
-        .stderr_contains("invalid pattern");
+        .stderr_contains("Unmatched [, [^, [:, [., or [=");
 
     // -A trailing context still printed after the cutoff.
     let (_s, mut c) = ucmd();
@@ -833,12 +914,12 @@ fn inverted_empty_pattern_short_circuits() {
 
     // Pattern compilation fails before any input is read.
     let (_s, mut c) = ucmd();
-    c.args(&["-e", "", "-e", "[", "-v"])
+    c.args(&["-e", "", "-e", "[a", "-v"])
         .ignore_stdin_write_error()
         .pipe_in("a\n")
         .fails_with_code(2)
         .no_stdout()
-        .stderr_contains("invalid pattern");
+        .stderr_contains("Unmatched [, [^, [:, [., or [=");
 }
 
 #[test]

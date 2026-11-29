@@ -8,14 +8,16 @@ use memchr::memmem;
 use onig::{RegexOptions, Region, SearchOptions, Syntax, SyntaxBehavior, SyntaxOperator};
 use onig_sys::{
     ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, ONIGERR_MATCH_STACK_LIMIT_OVER,
-    ONIGERR_RETRY_LIMIT_IN_MATCH_OVER, OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding,
-    OnigEncodingASCII, OnigEncodingUTF8,
+    ONIGERR_PREMATURE_END_OF_CHAR_CLASS, ONIGERR_RETRY_LIMIT_IN_MATCH_OVER,
+    OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding, OnigEncodingASCII, OnigEncodingUTF8,
 };
 use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use uucore::error::{UResult, USimpleError};
 use uucore::show_warning;
+
+const UNMATCHED_BRACKET: &str = "Unmatched [, [^, [:, [., or [=";
 
 static ONIG_NEW_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -56,10 +58,9 @@ impl<'a> Matcher<'a> {
             .into_iter()
             .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
         let byte_locale = locale.is_some_and(|value| value == "C" || value == "POSIX");
-        let encoding = regex_encoding(byte_locale);
         let mut patterns = Vec::with_capacity(config.patterns.len());
         for raw in config.patterns {
-            patterns.push(CompiledPattern::compile(raw, config, encoding)?);
+            patterns.push(CompiledPattern::compile(raw, config, byte_locale)?);
         }
 
         // If we can reduce the whole pattern set to literal needles, keep a
@@ -353,7 +354,8 @@ struct CompiledPattern {
 }
 
 impl CompiledPattern {
-    fn compile(pattern: &str, config: &Config, encoding: OnigEncoding) -> UResult<Self> {
+    fn compile(raw_pattern: &str, config: &Config, byte_locale: bool) -> UResult<Self> {
+        let pattern = raw_pattern;
         let mut syntax = *match config.regex_mode {
             RegexMode::Fixed => Syntax::asis(),
             RegexMode::Basic => Syntax::grep(),
@@ -409,6 +411,16 @@ impl CompiledPattern {
         };
         let pattern = null_data_normalized.as_deref().unwrap_or(pattern);
 
+        // Last rewrite: the other ones do not expect escapes in brackets.
+        let mut collating_rewritten = None;
+        if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
+            && pattern.contains("[.")
+        {
+            collating_rewritten = Some(rewrite_collating_symbols(pattern, byte_locale)?);
+            syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
+        }
+        let pattern = collating_rewritten.as_deref().unwrap_or(pattern);
+
         if config.regex_mode == RegexMode::Perl {
             // GNU grep supports `(?P<name>...)`.
             // Unfortunately, the onig crate defines the OP2 flag without the
@@ -440,31 +452,28 @@ impl CompiledPattern {
             }
         }
 
-        fn compile_with(
-            pattern: &str,
-            syntax: &Syntax,
-            options: RegexOptions,
-            encoding: OnigEncoding,
-        ) -> UResult<OnigRegex> {
-            OnigRegex::compile(pattern, syntax, options, encoding).map_err(|err| {
-                // A reversed range like `[b-a]` is ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS.
-                // GNU grep reports it simply as "Invalid range end" (no pattern
-                // echoed), so translate this code to match its diagnostic.
-                let message = match err.code {
-                    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => "Invalid range end".to_string(),
-                    _ => format!("invalid pattern \"{pattern}\": {}", err.message),
-                };
-                USimpleError::new(2, message)
-            })
-        }
+        let compile_with = |options| {
+            OnigRegex::compile(pattern, &syntax, options, regex_encoding(byte_locale)).map_err(
+                |err| {
+                    // A reversed range like `[b-a]` is ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS.
+                    // GNU grep reports it simply as "Invalid range end" (no pattern
+                    // echoed), so translate this code to match its diagnostic.
+                    let message = match err.code {
+                        ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => "Invalid range end".to_string(),
+                        ONIGERR_PREMATURE_END_OF_CHAR_CLASS
+                            if config.regex_mode != RegexMode::Perl =>
+                        {
+                            UNMATCHED_BRACKET.to_string()
+                        }
+                        _ => format!("invalid pattern \"{raw_pattern}\": {}", err.message),
+                    };
+                    USimpleError::new(2, message)
+                },
+            )
+        };
 
-        let leftmost = compile_with(pattern, &syntax, options, encoding)?;
-        let longest_anchored = compile_with(
-            pattern,
-            &syntax,
-            options | RegexOptions::REGEX_OPTION_FIND_LONGEST,
-            encoding,
-        )?;
+        let leftmost = compile_with(options)?;
+        let longest_anchored = compile_with(options | RegexOptions::REGEX_OPTION_FIND_LONGEST)?;
         Ok(Self {
             leftmost,
             longest_anchored,
@@ -774,7 +783,8 @@ fn scan_bracket(pattern: &[u8], start: usize) -> (bool, usize) {
             && matches!(pattern.get(i + 2), Some(&other) if other != b']')
         {
             state |= HAS_RANGE_OR_CLASS;
-            i += 3;
+            // The end of the range can be a `[.c.]`: leave it to the next iteration.
+            i += if pattern[i + 2] == b'[' { 2 } else { 3 };
             continue;
         }
         state |= if c == b':' { LAST_IS_COLON } else { HAS_OTHER };
@@ -869,6 +879,71 @@ fn bracket_end(pattern: &[u8], start: usize, mode: RegexMode) -> usize {
         }
     }
     pattern.len()
+}
+
+/// Replace the `[.c.]` in bracket expressions with `c`, as Oniguruma does not
+/// support collating symbols. In the result, a backslash in a bracket is an escape.
+fn rewrite_collating_symbols(pattern: &str, byte_locale: bool) -> UResult<String> {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        let token_len = match c {
+            '[' => scan_bracket(rest.as_bytes(), 1).1,
+            '\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+            _ => c.len_utf8(),
+        };
+        let (token, tail) = rest.split_at(token_len);
+        if c == '[' {
+            out.push('[');
+            rewrite_bracket_body(&token[1..], byte_locale, &mut out)?;
+        } else {
+            out.push_str(token);
+        }
+        rest = tail;
+    }
+    Ok(out)
+}
+
+fn rewrite_bracket_body(body: &str, byte_locale: bool, out: &mut String) -> UResult<()> {
+    let mut rest = body;
+    while let Some(c) = rest.chars().next() {
+        let mut element_len = c.len_utf8();
+        if c == '['
+            && let Some(delimiter @ (b':' | b'.' | b'=')) = rest.as_bytes().get(1).copied()
+        {
+            let end = find_bracket_subexpr_end(rest.as_bytes(), 2, delimiter);
+            if delimiter == b'.' {
+                let end = end.ok_or_else(|| USimpleError::new(2, UNMATCHED_BRACKET.to_string()))?;
+                push_collating_character(&rest[2..end - 2], byte_locale, out)?;
+                rest = &rest[end..];
+                continue;
+            }
+            element_len = end.unwrap_or(element_len);
+        } else if c == '\\' {
+            out.push('\\');
+        }
+        out.push_str(&rest[..element_len]);
+        rest = &rest[element_len..];
+    }
+    Ok(())
+}
+
+/// Add the character `name` to a bracket expression, as a literal.
+fn push_collating_character(name: &str, byte_locale: bool, out: &mut String) -> UResult<()> {
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii() || !byte_locale => {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+            Ok(())
+        }
+        _ => Err(USimpleError::new(
+            2,
+            "Invalid collation character".to_string(),
+        )),
+    }
 }
 
 #[cfg(test)]
