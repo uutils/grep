@@ -341,6 +341,7 @@ fn ere_repeat_operator_after_group_or_alternation_matches_empty() {
         ("b|{2,3}a", "b\na\nc\n", "b\na\n"),
         ("x|**y", "y\nx\nz\n", "y\nx\n"),
         ("(**z)", "z\nw\n", "z\n"),
+        ("(*a|b\\[c])", "a\nb[c]\nz\n", "a\nb[c]\n"),
     ];
     for (pattern, input, expected) in cases {
         let (_s, mut c) = ucmd();

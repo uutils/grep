@@ -939,6 +939,10 @@ mod tests {
             normalize_ere_repeat_operators("b|**a"),
             Some("b|a".to_string())
         );
+        assert_eq!(
+            normalize_ere_repeat_operators("(*a|b\\[c])"),
+            Some("(a|b\\[c])".to_string())
+        );
         assert_eq!(normalize_ere_repeat_operators("b|\\*a"), None);
         assert_eq!(normalize_ere_repeat_operators("b|[*]a"), None);
         assert_eq!(normalize_ere_repeat_operators("b|{}a"), None);
