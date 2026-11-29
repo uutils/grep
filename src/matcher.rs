@@ -750,7 +750,7 @@ fn find_bracket_subexpr_end(pattern: &[u8], start: usize, delimiter: u8) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{has_confusing_bracket, plain_literal, utf8_char_step};
+    use super::{has_confusing_bracket, plain_literal, precheck_pattern, utf8_char_step};
     use crate::RegexMode;
 
     #[test]
@@ -872,5 +872,25 @@ mod tests {
         ] {
             assert!(!has_confusing_bracket(p.as_bytes()), "pattern {p:?}");
         }
+    }
+
+    #[test]
+    fn rejects_oversized_interval_counts() {
+        assert_eq!(
+            precheck_pattern(b"a\\{32768\\}", RegexMode::Basic),
+            Err("Regular expression too big")
+        );
+        assert_eq!(
+            precheck_pattern(b"a{0,32768}", RegexMode::Extended),
+            Err("Regular expression too big")
+        );
+        assert_eq!(
+            precheck_pattern(b"a\\{0,32767\\}", RegexMode::Basic),
+            Ok(())
+        );
+        assert_eq!(
+            precheck_pattern(b"a{32767}", RegexMode::Extended),
+            Ok(())
+        );
     }
 }
