@@ -2849,5 +2849,3 @@ fn null_data_anchors_cover_bre_ere_and_record_end() {
         .succeeds()
         .stdout_only("1\n");
 }
-
-
