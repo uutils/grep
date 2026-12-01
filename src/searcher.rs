@@ -39,6 +39,11 @@ pub struct Searcher<'a> {
     session_last_match_end: u64,
 }
 
+/// The `-T` field width for an input of `size` bytes: the digits of its size.
+fn padded_width(size: u64) -> usize {
+    size.max(1).ilog10() as usize + 1
+}
+
 impl<'a> Searcher<'a> {
     pub fn new(config: &'a Config<'a>, matcher: Matcher<'a>, writer: OutputWriter<'a>) -> Self {
         Self {
@@ -105,11 +110,16 @@ impl<'a> Searcher<'a> {
             ManuallyDrop::new(unsafe { File::from_raw_fd(0) })
         };
 
-        let path = Path::new(&self.config.label);
+        let path = Path::new(self.config.label);
 
-        // Stdin is not seekable; use fixed width.
+        // Like a named file, a regular file on stdin sizes the field from its
+        // length; anything else (a pipe, a terminal) gets a fixed width.
         if self.writer.wants_padded_line_numbers() {
-            self.writer.set_line_number_width(19);
+            let width = match stdin.metadata() {
+                Ok(m) if m.is_file() => padded_width(m.len()),
+                _ => 19,
+            };
+            self.writer.set_line_number_width(width);
         }
 
         // Where standard input was before we started buffering ahead of it.
@@ -126,7 +136,7 @@ impl<'a> Searcher<'a> {
             let _ = stdin.seek(SeekFrom::Start(start + self.session_last_match_end));
         }
 
-        self.record_result(OsStr::new(&self.config.label), result)
+        self.record_result(self.config.label, result)
     }
 
     /// Flush output and produce the overall result.
@@ -156,13 +166,30 @@ impl<'a> Searcher<'a> {
         start: &Path,
         strip_root: bool,
     ) -> ControlFlow<()> {
+        let start = Self::trim_trailing_slashes(start);
         let mut walker = WalkDir::new(start)
             .follow_links(self.config.follow_symlinks)
             .into_iter();
 
         while let Some(entry) = walker.next() {
-            let Ok(entry) = entry else {
-                continue;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    self.had_error = true;
+                    let path = err.path().unwrap_or(start);
+                    let path = if strip_root {
+                        Self::strip_dot_prefix(path)
+                    } else {
+                        path
+                    };
+                    if err.loop_ancestor().is_some() {
+                        self.writer.report_recursive_loop(path);
+                    } else {
+                        let io_err = err.io_error().unwrap();
+                        self.writer.report_io_error(path.as_os_str(), io_err);
+                    }
+                    continue;
+                }
             };
 
             let file_type = entry.file_type();
@@ -170,7 +197,13 @@ impl<'a> Searcher<'a> {
             // We're only interested in files, so skip dirs.
             // If we have a --exclude-dir pattern, skip matching directories entirely.
             if file_type.is_dir() {
-                if self.config.exclude_dir_globs.skips(entry.file_name()) {
+                // An exclude-dir pattern can match the directory's base name,
+                // its path as walked, or a starting point as written.
+                let globs = &self.config.exclude_dir_globs;
+                if globs.skips(entry.file_name())
+                    || globs.skips(entry.path().as_os_str())
+                    || (entry.depth() == 0 && globs.skips(start.as_os_str()))
+                {
                     walker.skip_current_dir();
                 }
                 continue;
@@ -208,8 +241,7 @@ impl<'a> Searcher<'a> {
         let result = File::open(path).and_then(|mut file| {
             if self.writer.wants_padded_line_numbers() {
                 let file_size = file.metadata().map_or(0, |m| m.len());
-                self.writer
-                    .set_line_number_width(file_size.max(1).ilog10() as usize + 1);
+                self.writer.set_line_number_width(padded_width(file_size));
             }
             self.session_run(lb, path, &mut file)
         });
@@ -228,10 +260,7 @@ impl<'a> Searcher<'a> {
                 }
             }
             Ok(false) => {}
-            Err(err) => {
-                self.had_error = true;
-                self.writer.report_io_error(label, &err);
-            }
+            Err(err) => self.report_read_error(label, &err),
         }
 
         ControlFlow::Continue(())
@@ -335,28 +364,39 @@ impl<'a> Searcher<'a> {
 
         let mut count: u64 = 0;
         let mut matched = false;
-        'outer: while let Some((chunk, chunk_off)) = lb.read_chunk(reader)? {
+        let mut read_error = None;
+        'outer: loop {
+            let (chunk, chunk_off) = match lb.read_chunk(reader) {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(err) => {
+                    read_error = Some(err);
+                    break;
+                }
+            };
             let mut p = 0;
             while p < chunk.len() {
                 let Some(rel) = leftmost_match(finders, &chunk[p..]) else {
                     break;
                 };
-                if max.is_some_and(|mx| count >= mx) {
-                    break 'outer;
-                }
                 let (_, line_end) = line_bounds(chunk, p + rel);
                 count += 1;
                 matched = true;
                 // Each line counts once: resume past this line's terminator.
                 p = line_end + 1;
                 self.session_last_match_end = chunk_off + p as u64;
-                if stop_at_first {
+                // Stop as soon as the limit is reached: reading on would block
+                // on input that stays open, such as a pipe from `tail -f`.
+                if stop_at_first || max.is_some_and(|mx| count >= mx) {
                     break 'outer;
                 }
             }
         }
 
         self.session_match_count = count;
+        if let Some(err) = read_error {
+            self.report_read_error(path.as_os_str(), &err);
+        }
 
         // `-l`/`-L` take precedence over `-c`, matching the line-at-a-time path.
         if self.config.quiet {
@@ -399,6 +439,9 @@ impl<'a> Searcher<'a> {
         // Number of terminators in all previously consumed chunks (for `-n`).
         let mut base_lines: u64 = 0;
 
+        // Set once `-m` is satisfied, so no further input is read.
+        let mut reached_max = false;
+
         'outer: while let Some((chunk, chunk_off)) = lb.read_chunk(reader)? {
             let mut p = 0;
             // NUL scanned up to here; terminators counted up to `nl_cursor`.
@@ -410,9 +453,6 @@ impl<'a> Searcher<'a> {
                 let Some(rel) = leftmost_match(finders, &chunk[p..]) else {
                     break;
                 };
-                if max.is_some_and(|mx| count >= mx) {
-                    break 'outer;
-                }
                 let (line_beg, line_end) = line_bounds(chunk, p + rel);
 
                 // A NUL anywhere up to this line marks the file binary, as does
@@ -464,6 +504,10 @@ impl<'a> Searcher<'a> {
                 matched = true;
                 p = line_end + 1;
                 self.session_last_match_end = chunk_off + p as u64;
+                if max.is_some_and(|mx| count >= mx) {
+                    reached_max = true;
+                    break;
+                }
             }
 
             // Carry NUL detection and the line tally across the chunk boundary.
@@ -472,6 +516,9 @@ impl<'a> Searcher<'a> {
             }
             if want_lineno {
                 base_lines += nl_before + count_terminators(&chunk[nl_cursor..]);
+            }
+            if reached_max {
+                break;
             }
         }
 
@@ -503,8 +550,17 @@ impl<'a> Searcher<'a> {
         lb.reset();
 
         let mut line_number: u64 = 0;
+        let mut read_error = None;
 
-        while let Some((line, line_start)) = lb.read_line(reader)? {
+        loop {
+            let (line, line_start) = match lb.read_line(reader) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(err) => {
+                    read_error = Some(err);
+                    break;
+                }
+            };
             line_number += 1;
             // Offset of the next line. A final line without a terminator makes
             // this one byte past the input, which reads the same as its end.
@@ -552,7 +608,18 @@ impl<'a> Searcher<'a> {
             }
         }
 
+        if let Some(err) = read_error {
+            self.report_read_error(path.as_os_str(), &err);
+        }
         self.session_finalize(path)
+    }
+
+    /// Report an error opening or reading `label`. A read error ends the file
+    /// like end of input does: it is reported right away, and the lines read so far still count, so `-c` prints the count
+    /// and `-L` the name, as GNU grep does.
+    fn report_read_error(&mut self, label: &OsStr, err: &io::Error) {
+        self.had_error = true;
+        self.writer.report_io_error(label, err);
     }
 
     /// Mark the file as binary when `predicate` returns true.
@@ -721,6 +788,22 @@ impl<'a> Searcher<'a> {
 
         // SAFETY: We sliced off a pure ASCII prefix off of `path`.
         Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(bytes) })
+    }
+
+    /// Reduce a run of trailing slashes on a directory operand to a single
+    /// slash, as GNU grep does, so `tree//` walks as `tree/sub/...` rather
+    /// than `tree//sub/...`. Slashes inside the operand are left alone, and
+    /// so is an operand made only of slashes.
+    fn trim_trailing_slashes(path: &Path) -> &Path {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let keep = match bytes.iter().rposition(|&b| b != b'/') {
+            // Keep the last non-slash byte plus at most one slash after it.
+            Some(last) => bytes.len().min(last + 2),
+            None => bytes.len(),
+        };
+
+        // SAFETY: We only sliced off ASCII slashes from the end of `path`.
+        Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[..keep]) })
     }
 
     fn is_special_file(path: &Path) -> bool {

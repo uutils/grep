@@ -16,7 +16,9 @@ use crate::line_buffer::LineBuffer;
 use crate::matcher::Matcher;
 use crate::output::OutputWriter;
 use crate::searcher::Searcher;
-use clap::{Arg, ArgAction, Command};
+use clap::builder::{EnumValueParser, PossibleValue};
+use clap::{Arg, ArgAction, Command, ValueEnum};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Read};
 use std::path::Path;
@@ -45,6 +47,21 @@ enum ColorMode {
     Always,
     Never,
     Auto,
+}
+
+/// The `--color` arguments. Like GNU grep, accept the synonyms in any case.
+impl ValueEnum for ColorMode {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Always, Self::Never, Self::Auto]
+    }
+
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        Some(match self {
+            Self::Always => PossibleValue::new("always").aliases(["yes", "force"]),
+            Self::Never => PossibleValue::new("never").aliases(["no", "none"]),
+            Self::Auto => PossibleValue::new("auto").aliases(["tty", "if-tty"]),
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +93,9 @@ pub struct ColorConfig<'a> {
 
     pub reverse_video: bool,
     pub no_erase: bool,
+
+    /// Whether `GREP_COLOR` still sets a match color after `GREP_COLORS`.
+    pub uses_grep_color: bool,
 }
 
 /// Include and exclude patterns, in command-line order. As in GNU grep, the
@@ -94,7 +114,7 @@ pub struct Config<'a> {
     pub follow_symlinks: bool,
     pub file_globs: GlobSet,
     pub exclude_dir_globs: GlobSet,
-    pub label: &'a str,
+    pub label: &'a OsStr,
     #[cfg(windows)]
     pub strip_cr: bool,
     pub binary_mode: BinaryMode,
@@ -137,6 +157,22 @@ fn read_error(label: impl std::fmt::Display, err: &std::io::Error) -> Box<dyn UE
     USimpleError::new(2, format!("{label}: {}", strip_errno(err)))
 }
 
+/// Read a file named by `-f` or `--exclude-from`, where `-` means standard
+/// input. An unreadable file is mapped to the usage error here so both callers
+/// can simply use `?`.
+fn read_pattern_file(path: &OsStr) -> UResult<String> {
+    let (label, contents) = if path == "-" {
+        let mut buf = String::new();
+        (
+            std::borrow::Cow::Borrowed("(standard input)"),
+            std::io::stdin().read_to_string(&mut buf).map(|_| buf),
+        )
+    } else {
+        (path.to_string_lossy(), std::fs::read_to_string(path))
+    };
+    contents.map_err(|err| read_error(label, &err))
+}
+
 #[uucore::main(no_signals)]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let args = expand_num_shorthand(args);
@@ -158,7 +194,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let perl_regexp = matches.get_flag("perl_regexp");
     let regexp = matches.get_many::<String>("regexp").unwrap_or_default();
     let file_pattern = matches
-        .get_many::<String>("file_pattern")
+        .get_many::<OsString>("file_pattern")
         .unwrap_or_default();
     let ignore_case = matches.get_flag("ignore_case");
     let word_regexp = matches.get_flag("word_regexp");
@@ -174,8 +210,8 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let with_filename = matches.get_flag("with_filename");
     let no_filename = matches.get_flag("no_filename");
     let label = matches
-        .get_one::<String>("label")
-        .map_or("(standard input)", |s| s.as_str());
+        .get_one::<OsString>("label")
+        .map_or_else(|| OsStr::new("(standard input)"), |s| s.as_os_str());
     let only_matching = matches.get_flag("only_matching");
     let quiet = matches.get_flag("quiet");
     let binary_files = matches
@@ -202,9 +238,11 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         .get_one::<String>("group_separator")
         .map_or("--", |s| s.as_str());
     let no_group_separator = matches.get_flag("no_group_separator");
+    // Color output requires an explicit --color option.
     let color = matches
-        .get_one::<String>("color")
-        .map_or("", |s| s.as_str());
+        .get_one::<ColorMode>("color")
+        .copied()
+        .unwrap_or(ColorMode::Never);
     #[cfg(windows)]
     let binary = matches.get_flag("binary");
 
@@ -241,16 +279,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
 
         for path in file_pattern {
-            let contents = if *path == "-" {
-                let mut buf = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut buf)
-                    .map_err(|err| read_error("(standard input)", &err))?;
-                buf
-            } else {
-                std::fs::read_to_string(path).map_err(|err| read_error(path, &err))?
-            };
-            pattern_strings.push(contents);
+            pattern_strings.push(read_pattern_file(path)?);
         }
         for contents in &pattern_strings {
             if !contents.is_empty() {
@@ -275,6 +304,13 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             2,
             "no PATTERN specified. Try 'grep --help' for more information.".to_string(),
         ));
+    }
+
+    // GNU grep drops exact duplicate patterns before choosing the matcher,
+    // so `-P -e foo -e foo` is still a single pattern.
+    {
+        let mut seen = HashSet::new();
+        patterns.retain(|pattern| seen.insert(*pattern));
     }
 
     // GNU grep's PCRE backend (-P) supports only a single pattern.
@@ -320,12 +356,6 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         Some("skip") => DeviceMode::Skip,
         _ => DeviceMode::Default,
     };
-    let color = match color {
-        "always" => ColorMode::Always,
-        "auto" => ColorMode::Auto,
-        // Color output requires an explicit --color option.
-        _ => ColorMode::Never,
-    };
     // With "-o" the context lines themselves are not printed (see
     // `Writer::write_line`), but GNU grep still tracks the context groups and
     // prints the group separator between groups that are not adjacent.
@@ -347,11 +377,11 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
     }
     if let (Some(paths), Some(indices)) = (
-        matches.get_many::<String>("exclude_from"),
+        matches.get_many::<OsString>("exclude_from"),
         matches.indices_of("exclude_from"),
     ) {
         for (i, path) in indices.zip(paths) {
-            let contents = std::fs::read_to_string(path).map_err(|err| read_error(path, &err))?;
+            let contents = read_pattern_file(path)?;
             for line in contents.lines() {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
@@ -368,6 +398,14 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let exclude_dir_globs = {
         let mut patterns = GlobSet::with_capacity(exclude_dir.len());
         for pattern in exclude_dir {
+            // GNU grep ignores trailing slashes in --exclude-dir (NEWS 2.19),
+            // because the match is against the directory's bare name.
+            let normalized = pattern.trim_end_matches('/');
+            let pattern = if normalized.is_empty() {
+                pattern.as_str()
+            } else {
+                normalized
+            };
             patterns.add(false, pattern)?;
         }
         patterns
@@ -399,12 +437,11 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                 }
         }
     };
-    // GNU grep treats GREP_COLOR as deprecated: when it is set and color output
-    // is active, warn and point users at the GREP_COLORS 'mt' capability.
-    if use_color && !grep_color.is_empty() {
-        show_warning!("GREP_COLOR='{grep_color}' is deprecated; use GREP_COLORS='mt={grep_color}'");
-    }
     let color_config = ColorConfig::from_env(&grep_color, &grep_colors);
+    // GNU grep treats GREP_COLOR as deprecated: when color output is active and
+    // GREP_COLORS leaves it in charge of a match color, warn and point users at
+    // the GREP_COLORS 'mt' capability.
+    let warn_grep_color = use_color && color_config.uses_grep_color;
 
     let config = Config {
         // Searcher
@@ -451,8 +488,11 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 
     let matcher = Matcher::compile(&config)?;
 
-    // grep with -m 0 should not open any file
-    if config.max_count == Some(0) {
+    // grep with -m 0 should not open any file. Neither should an empty pattern list
+    // (e.g. `-f /dev/null`), which matches no line, except with `-v` (every line is
+    // selected) or `-L` (every file is listed), which still have to read the inputs.
+    if config.max_count == Some(0) || (patterns.is_empty() && !invert_match && !files_without_match)
+    {
         return Err(ExitCode::new(1));
     }
 
@@ -460,6 +500,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // and exits as "no match" without reading any input files.
     if invert_match && patterns.iter().any(|pattern| pattern.is_empty()) {
         return Err(ExitCode::new(1));
+    }
+
+    if warn_grep_color {
+        show_warning!("GREP_COLOR='{grep_color}' is deprecated; use GREP_COLORS='mt={grep_color}'");
     }
 
     let writer = OutputWriter::new(&config);
@@ -498,6 +542,8 @@ pub fn uu_app() -> Command {
         // options take the last); make clap replace rather than error. Args
         // with ArgAction::Append (e.g. -e/-f/--include) still accumulate.
         .args_override_self(true)
+        // Like getopt_long, accept any unambiguous prefix of a long option.
+        .infer_long_args(true)
         .after_help(
             "When FILE is '-', read standard input.  If no FILE is given, read standard \
              input, but with -r, recursively search the working directory instead.  With \
@@ -553,8 +599,10 @@ pub fn uu_app() -> Command {
                 .short('f')
                 .long("file")
                 .value_name("FILE")
+                .value_parser(clap::builder::ValueParser::os_string())
                 .help("take PATTERNS from FILE")
-                .action(ArgAction::Append),
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("ignore_case")
@@ -666,7 +714,9 @@ pub fn uu_app() -> Command {
             Arg::new("label")
                 .long("label")
                 .value_name("LABEL")
-                .help("use LABEL as the standard input file name prefix"),
+                .value_parser(clap::builder::ValueParser::os_string())
+                .help("use LABEL as the standard input file name prefix")
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("only_matching")
@@ -738,28 +788,33 @@ pub fn uu_app() -> Command {
                 .long("include")
                 .value_name("GLOB")
                 .help("search only files that match GLOB (a file pattern)")
-                .action(ArgAction::Append),
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("exclude")
                 .long("exclude")
                 .value_name("GLOB")
                 .help("skip files that match GLOB")
-                .action(ArgAction::Append),
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("exclude_from")
                 .long("exclude-from")
                 .value_name("FILE")
+                .value_parser(clap::builder::ValueParser::os_string())
                 .help("skip files that match any file pattern from FILE")
-                .action(ArgAction::Append),
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("exclude_dir")
                 .long("exclude-dir")
                 .value_name("GLOB")
                 .help("skip directories that match GLOB")
-                .action(ArgAction::Append),
+                .action(ArgAction::Append)
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("files_without_match")
@@ -827,7 +882,8 @@ pub fn uu_app() -> Command {
                 .long("group-separator")
                 .value_name("SEP")
                 .help("print SEP on line between matches with context")
-                .default_value("--"),
+                .default_value("--")
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("no_group_separator")
@@ -841,7 +897,8 @@ pub fn uu_app() -> Command {
                 .alias("colour")
                 .value_name("WHEN")
                 .help("use markers to highlight the matching strings; WHEN is 'always', 'never', or 'auto'")
-                .value_parser(["always", "never", "auto"])
+                .value_parser(EnumValueParser::<ColorMode>::new())
+                .ignore_case(true)
                 .default_missing_value("auto")
                 .num_args(0..=1)
                 .require_equals(true),
@@ -860,23 +917,6 @@ pub fn uu_app() -> Command {
 /// Note that `-a12b` means `-a -C 12 -b`.
 fn expand_num_shorthand(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
     const SHORT_OPTS_WITH_VALUE: &[u8] = b"efmABCDd";
-    const LONG_OPTS_WITH_VALUE: &[&[u8]] = &[
-        b"regexp",
-        b"file",
-        b"max-count",
-        b"label",
-        b"after-context",
-        b"before-context",
-        b"context",
-        b"devices",
-        b"directories",
-        b"binary-files",
-        b"include",
-        b"exclude",
-        b"exclude-from",
-        b"exclude-dir",
-        b"group-separator",
-    ];
 
     // Rebuild a single option argument out of `prefix` and `bytes`.
     fn option(prefix: &str, bytes: &[u8]) -> OsString {
@@ -906,9 +946,9 @@ fn expand_num_shorthand(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
             break;
         }
 
-        // Skip --long options.
+        // Skip --long options, and the next argument if it is their value.
         if let Some(name) = arg.strip_prefix(b"-") {
-            i += 1 + usize::from(LONG_OPTS_WITH_VALUE.contains(&name));
+            i += 1 + usize::from(long_option_takes_next_arg(name));
             continue;
         }
 
@@ -959,6 +999,79 @@ fn expand_num_shorthand(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
     }
 
     out
+}
+
+/// Every long option with its aliases, and whether it reads its value from the
+/// next argument. Keep in sync with `uu_app()`; `long_option_table_matches_uu_app`
+/// checks it.
+const LONG_OPTS: &[(&[&str], bool)] = &[
+    (&["extended-regexp"], false),
+    (&["fixed-strings"], false),
+    (&["basic-regexp"], false),
+    (&["perl-regexp"], false),
+    (&["regexp"], true),
+    (&["file"], true),
+    (&["ignore-case"], false),
+    (&["no-ignore-case"], false),
+    (&["word-regexp"], false),
+    (&["line-regexp"], false),
+    (&["null-data"], false),
+    (&["no-messages"], false),
+    (&["invert-match"], false),
+    (&["version"], false),
+    (&["help"], false),
+    (&["max-count"], true),
+    (&["byte-offset"], false),
+    (&["line-number"], false),
+    (&["line-buffered"], false),
+    (&["with-filename"], false),
+    (&["no-filename"], false),
+    (&["label"], true),
+    (&["only-matching"], false),
+    (&["quiet", "silent"], false),
+    (&["binary-files"], true),
+    (&["text"], false),
+    (&["directories"], true),
+    (&["devices"], true),
+    (&["recursive"], false),
+    (&["dereference-recursive"], false),
+    (&["include"], true),
+    (&["exclude"], true),
+    (&["exclude-from"], true),
+    (&["exclude-dir"], true),
+    (&["files-without-match"], false),
+    (&["files-with-matches"], false),
+    (&["count"], false),
+    (&["initial-tab"], false),
+    (&["null"], false),
+    (&["before-context"], true),
+    (&["after-context"], true),
+    (&["context"], true),
+    (&["group-separator"], true),
+    (&["no-group-separator"], false),
+    (&["color", "colour"], false),
+    (&["binary"], false),
+];
+
+/// Whether the long option `name` (the part after `--`) reads its value from
+/// the next argument. `name` may be abbreviated the way clap's
+/// `infer_long_args` resolves it: an exact name wins, otherwise the prefix must
+/// select a single option. Anything clap will reject is reported as `false`.
+fn long_option_takes_next_arg(name: &[u8]) -> bool {
+    let starts_with_name = |opt: &&str| opt.as_bytes().starts_with(name);
+    if let Some((_, takes_value)) = LONG_OPTS
+        .iter()
+        .find(|(names, _)| names.iter().any(|n| n.as_bytes() == name))
+    {
+        return *takes_value;
+    }
+    let mut prefixed = LONG_OPTS
+        .iter()
+        .filter(|(names, _)| names.iter().any(starts_with_name));
+    match (prefixed.next(), prefixed.next()) {
+        (Some((_, takes_value)), None) => *takes_value,
+        _ => false,
+    }
 }
 
 impl Default for GlobSet {
@@ -1019,11 +1132,17 @@ impl<'a> ColorConfig<'a> {
             context_line: "",
             reverse_video: false,
             no_erase: false,
+            uses_grep_color: false,
         };
 
+        // Which match colors still come from GREP_COLOR.
+        let mut selected_from_grep_color = false;
+        let mut context_from_grep_color = false;
         if !grep_color.is_empty() {
             config.matched_selected = grep_color;
             config.matched_context = grep_color;
+            selected_from_grep_color = true;
+            context_from_grep_color = true;
         }
 
         // GNU grep retains prior settings and stops at an empty assignment key
@@ -1038,9 +1157,17 @@ impl<'a> ColorConfig<'a> {
                     "mt" => {
                         config.matched_selected = value;
                         config.matched_context = value;
+                        selected_from_grep_color = false;
+                        context_from_grep_color = false;
                     }
-                    "ms" => config.matched_selected = value,
-                    "mc" => config.matched_context = value,
+                    "ms" => {
+                        config.matched_selected = value;
+                        selected_from_grep_color = false;
+                    }
+                    "mc" => {
+                        config.matched_context = value;
+                        context_from_grep_color = false;
+                    }
                     "fn" => config.filename = value,
                     "ln" => config.line_number = value,
                     "bn" => config.byte_offset = value,
@@ -1060,6 +1187,53 @@ impl<'a> ColorConfig<'a> {
             }
         }
 
+        config.uses_grep_color = selected_from_grep_color || context_from_grep_color;
         config
+    }
+}
+
+#[cfg(test)]
+mod long_option_tests {
+    use super::*;
+
+    #[test]
+    fn long_option_table_matches_uu_app() {
+        let app = uu_app();
+        let mut expected: Vec<(Vec<&str>, bool)> = app
+            .get_arguments()
+            .filter_map(|arg| {
+                let mut names = vec![arg.get_long()?];
+                names.extend(arg.get_all_aliases().unwrap_or_default());
+                let takes_value = arg.get_action().takes_values() && !arg.is_require_equals_set();
+                Some((names, takes_value))
+            })
+            .collect();
+        let mut actual: Vec<(Vec<&str>, bool)> = LONG_OPTS
+            .iter()
+            .map(|(names, takes_value)| (names.to_vec(), *takes_value))
+            .collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn takes_next_arg() {
+        let cases: &[(&[u8], bool)] = &[
+            (b"regexp", true),
+            (b"reg", true),
+            (b"colo", false),
+            // An exact name wins over the longer option it is a prefix of.
+            (b"binary", false),
+            (b"binary-f", true),
+            // Ambiguous prefixes and unknown names are rejected by clap.
+            (b"e", false),
+            (b"ex", false),
+            (b"nope", false),
+            (b"reg=x", false),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(long_option_takes_next_arg(name), *expected, "{name:?}");
+        }
     }
 }
