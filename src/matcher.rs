@@ -378,12 +378,9 @@ impl CompiledPattern {
         // existing non-DOTALL behavior. The GNU `pcre-context` test documents
         // this as current behavior until PCRE2.
         if config.null_data && matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
-<<<<<<< HEAD
             options |= RegexOptions::REGEX_OPTION_MULTILINE;
             syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_NOT_NEWLINE_IN_NEGATIVE_CC);
-=======
             options |= RegexOptions::REGEX_OPTION_MULTILINE | RegexOptions::REGEX_OPTION_SINGLELINE;
->>>>>>> ccf8666 (grep: make ^ and $ record anchors under -z)
         }
 
         fn compile_with(
@@ -617,7 +614,7 @@ fn has_empty_interval(pattern: &[u8]) -> bool {
                 continue;
             }
             b'[' => {
-                i = scan_bracket(pattern, i + 1).1;
+                i = scan_bracket(pattern, i + 1).1.unwrap_or(pattern.len());
                 after_atom = true;
                 continue;
             }
