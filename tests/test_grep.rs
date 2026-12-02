@@ -1489,7 +1489,7 @@ fn color_never_emits_no_escapes() {
 }
 
 // Guard against treating empty TERM or "DUMB" as "dumb".
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "cygwin")))]
 #[rstest]
 #[case::unset(None, false)]
 #[case::dumb(Some("dumb"), false)]

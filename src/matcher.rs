@@ -888,9 +888,6 @@ mod tests {
             precheck_pattern(b"a\\{0,32767\\}", RegexMode::Basic),
             Ok(())
         );
-        assert_eq!(
-            precheck_pattern(b"a{32767}", RegexMode::Extended),
-            Ok(())
-        );
+        assert_eq!(precheck_pattern(b"a{32767}", RegexMode::Extended), Ok(()));
     }
 }
