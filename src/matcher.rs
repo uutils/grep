@@ -74,7 +74,7 @@ impl<'a> Matcher<'a> {
     pub fn match_line(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
         let mut any_seen = false;
         let mut any_selected = false;
-        let positions: Vec<_> = MatchIter::new(&self.patterns, line)
+        let positions: Vec<_> = MatchIter::new(&self.patterns, line, self.byte_locale)
             .filter(|&(start, end)| {
                 any_seen = true;
                 // Drop matches that don't span the whole line if `-x` was requested.
@@ -166,7 +166,7 @@ struct MatchIter<'a> {
 }
 
 impl<'a> MatchIter<'a> {
-    fn new(patterns: &'a [CompiledPattern], line: &'a [u8]) -> Self {
+    fn new(patterns: &'a [CompiledPattern], line: &'a [u8], byte_locale: bool) -> Self {
         Self {
             cursors: patterns
                 .iter()
@@ -174,6 +174,7 @@ impl<'a> MatchIter<'a> {
                     let mut c = Cursor {
                         pattern,
                         line,
+                        byte_locale,
                         offset: 0,
                         pending: None,
                     };
@@ -219,6 +220,7 @@ impl<'a> Iterator for MatchIter<'a> {
 struct Cursor<'a> {
     pattern: &'a CompiledPattern,
     line: &'a [u8],
+    byte_locale: bool,
     /// Where the next `search_leftmost` call should start.
     offset: usize,
     /// Pre-fetched next match for this pattern.
@@ -242,10 +244,12 @@ impl Cursor<'_> {
             .longest_end_at(self.line, start)
             .unwrap_or(leftmost_end);
         // Advance the next search past the match we just found.
-        // Zero-length matches advance past the current character to avoid
-        // spinning forever and to prevent resuming in the middle of a multi-byte sequence.
+        // Zero-length matches advance past one character to avoid spinning
+        // forever. In a byte locale, every byte is a character.
         self.offset = if end > start {
             end
+        } else if self.byte_locale {
+            start + 1
         } else {
             start + utf8_char_step(self.line, start)
         };
