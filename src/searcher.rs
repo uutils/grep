@@ -537,7 +537,7 @@ impl<'a> Searcher<'a> {
         let mut read_error = None;
 
         loop {
-            let (line, line_start, ascii) = match lb.read_line(reader) {
+            let (line, line_start) = match lb.read_line(reader) {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(err) => {
@@ -564,7 +564,7 @@ impl<'a> Searcher<'a> {
                 return Ok(false);
             }
 
-            if let Some(positions) = self.session_match_line(line, ascii) {
+            if let Some(positions) = self.session_match_line(line) {
                 // TODO: GNU grep respects LANG. Here, I'm always checking for valid UTF-8.
                 if self.config.binary_mode != BinaryMode::WithoutMatch
                     && !self.session_mark_binary_if(|| std::str::from_utf8(line).is_err())
@@ -619,13 +619,13 @@ impl<'a> Searcher<'a> {
         self.config.binary_mode != BinaryMode::WithoutMatch
     }
 
-    fn session_match_line(&self, line: &[u8], ascii: bool) -> Option<Vec<(usize, usize)>> {
+    fn session_match_line(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
         if !self.session_can_match() {
             None
         } else if self.session_needs_match_positions() {
-            self.matcher.match_line(line, ascii)
+            self.matcher.match_line(line)
         } else {
-            self.matcher.is_match(line, ascii)
+            self.matcher.is_match(line)
         }
     }
 
