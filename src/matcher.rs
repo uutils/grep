@@ -228,11 +228,10 @@ impl Cursor<'_> {
             self.pending = None;
             return;
         };
-        if let Some((report_start, end)) = self.pattern.longest_end_at(self.line, span.match_start)
-        {
-            span.report_start = report_start;
-            span.end = end;
-        }
+        (span.report_start, span.end) = self
+            .pattern
+            .longest_end_at(self.line, span.match_start)
+            .unwrap_or((span.report_start, span.end));
         // Advance the next search past the match we just found.
         // Zero-length matches advance past the current character to avoid
         // spinning forever and to prevent resuming in the middle of a multi-byte sequence.
