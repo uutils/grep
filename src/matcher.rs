@@ -790,23 +790,18 @@ fn rewrite_collating_symbols(pattern: &str) -> UResult<Cow<'_, str>> {
                 while idx < close {
                     let b = bytes[idx];
                     if b == b'[' && bytes.get(idx + 1) == Some(&b'.') {
-                        let Some(end) = find_bracket_subexpr_end(bytes, idx + 2, b'.') else {
+                        let Some(end) =
+                            find_bracket_subexpr_end(bytes, idx + 2, b'.').filter(|&e| e <= close)
+                        else {
                             return Err(USimpleError::new(
                                 2,
                                 "Unmatched [, [^, [:, [., or [=".to_string(),
                             ));
                         };
-                        if end > close {
-                            return Err(USimpleError::new(
-                                2,
-                                "Unmatched [, [^, [:, [., or [=".to_string(),
-                            ));
-                        }
 
                         let sym_bytes = &bytes[idx + 2..end - 2];
-                        let sym = std::str::from_utf8(sym_bytes).map_err(|_| {
-                            USimpleError::new(2, "Invalid collation character".to_string())
-                        })?;
+                        let sym = std::str::from_utf8(sym_bytes)
+                            .expect("ASCII delimiters preserve UTF-8");
                         if sym.chars().count() != 1 {
                             return Err(USimpleError::new(
                                 2,
@@ -908,15 +903,22 @@ mod tests {
         assert_eq!(rewrite_collating_symbols("[[.-.]-z]").unwrap(), "[--z]");
         assert_eq!(rewrite_collating_symbols("[0-[.-.]]").unwrap(), "[0--]");
         assert_eq!(rewrite_collating_symbols("[[.^.]]").unwrap(), r"[\^]");
+        assert_eq!(rewrite_collating_symbols("[a[.^.]]").unwrap(), "[a^]");
         assert_eq!(rewrite_collating_symbols("[[.].]]").unwrap(), "[]]");
+        assert_eq!(rewrite_collating_symbols("[]a[.b.]]").unwrap(), "[]ab]");
+        assert_eq!(rewrite_collating_symbols("[[:[.a.]]").unwrap(), "[[:a]");
 
-        // Non-collating or escaped patterns borrow as-is
+        // Non-collating, unterminated, or escaped patterns borrow as-is
         assert!(matches!(
             rewrite_collating_symbols("abc").unwrap(),
             Cow::Borrowed(_)
         ));
         assert!(matches!(
             rewrite_collating_symbols("[.a.]").unwrap(),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            rewrite_collating_symbols("[[.a.").unwrap(),
             Cow::Borrowed(_)
         ));
         assert!(matches!(
