@@ -317,6 +317,7 @@ impl<'a> Searcher<'a> {
             && !self.config.has_context
             && !self.config.null_data
             && self.config.binary_mode != BinaryMode::WithoutMatch
+            && self.config.max_count != Some(0)
     }
 
     /// Buffer-at-a-time driver for literal patterns. Instead of testing every
