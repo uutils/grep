@@ -2648,7 +2648,8 @@ fn only_matching_empty_match_does_not_split_utf8() {
 }
 
 #[test]
-fn byte_locales_advance_one_byte_after_empty_match() {
+fn byte_locales_match_single_bytes() {
+    // An empty match advances one byte, so the second byte of `é` is still tried.
     for locale in ["C", "POSIX"] {
         let (_s, mut c) = ucmd();
         c.env("LC_ALL", locale)
@@ -2657,10 +2658,7 @@ fn byte_locales_advance_one_byte_after_empty_match() {
             .succeeds()
             .stdout_only_bytes(&b"1:\xa9\n"[..]);
     }
-}
 
-#[test]
-fn byte_locales_match_single_bytes() {
     // In C and POSIX every byte is a character, so `.` matches one byte of `é`.
     for locale in ["C", "POSIX"] {
         let (_s, mut c) = ucmd();
