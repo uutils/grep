@@ -505,11 +505,8 @@ impl CompiledPattern {
             );
             return region.pos(0).map(|(_, end)| end);
         };
-        let (seg_start, seg_end) = segments
-            .iter()
-            .skip(first)
-            .copied()
-            .find(|&(s, e)| s <= start && start <= e)?;
+        // `search_leftmost` leaves `first` at the matching segment.
+        let &(seg_start, seg_end) = segments.get(first)?;
         let segment = &line[seg_start..seg_end];
         let mut region = Region::new();
         self.longest_anchored.match_at(
@@ -542,12 +539,8 @@ impl CompiledPattern {
     }
 }
 
-/// Split `line` around bytes that are not valid UTF-8, returning the `(start,
-/// end)` of each valid run, including empty ones next to an invalid byte, or
-/// `None` when the whole line is valid. A byte that does not start a valid
-/// character is not a character, so no pattern may match across it (`.`, `\S`
-/// and negated classes included). Matching each run on its own keeps
-/// Oniguruma from stepping over it. Compute this once per line.
+/// Split around invalid UTF-8 so matches cannot cross it. Include empty runs;
+/// return `None` when the entire line is valid.
 fn utf8_segments(line: &[u8]) -> Option<Vec<(usize, usize)>> {
     let mut err = std::str::from_utf8(line).err()?;
     let mut segments = Vec::new();
