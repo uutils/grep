@@ -2806,6 +2806,7 @@ fn files_without_match_with_nothing_selectable() {
         .stderr_contains("missing.txt: ");
 }
 
+#[test]
 fn null_data_anchors_cover_bre_ere_and_record_end() {
     // BRE: `$` before alternation is a record anchor.
     let (_s, mut c) = ucmd();
