@@ -2266,6 +2266,47 @@ fn null_data_negated_bracket_matches_newline(#[values("-G", "-E")] mode: &str) {
 }
 
 #[test]
+fn null_data_anchors_are_record_anchors() {
+    // Anchors must not match next to an internal newline.
+    let failing_cases = [
+        // Existing cases.
+        (&["-z", "-c", "^beta"][..], "alpha\nbeta\n\0"),
+        (&["-z", "-c", "-E", "alpha$"][..], "alpha\nbeta\n\0"),
+        (&["-z", "-c", "-P", "beta$"][..], "alpha\nbeta\n\0"),
+        // BRE: `$` before alternation is a record anchor.
+        (&["-z", "-c", r"alpha$\|x"][..], "alpha\nbeta\0"),
+        // BRE: `$` inside a group is a record anchor.
+        (&["-z", "-c", r"\(alpha$\)"][..], "alpha\nbeta\0"),
+        // ERE: `^` must not match after an internal newline.
+        (&["-z", "-c", "-E", "^beta"][..], "alpha\nbeta\0"),
+    ];
+
+    for (args, input) in failing_cases {
+        let (_s, mut c) = ucmd();
+        c.args(args)
+            .pipe_in(input)
+            .fails_with_code(1)
+            .stdout_only("0\n");
+    }
+
+    // Anchors at the record edges must still match.
+    let matching_cases = [
+        &["-z", "-c", "^alpha"][..],
+        &["-z", "-c", "beta$"][..],
+        &["-z", "-c", "-E", "beta$"][..],
+        &["-z", "-c", "-P", "beta$"][..],
+    ];
+
+    for args in matching_cases {
+        let (_s, mut c) = ucmd();
+        c.args(args)
+            .pipe_in("alpha\nbeta\0")
+            .succeeds()
+            .stdout_only("1\n");
+    }
+}
+
+#[test]
 fn exit_codes_basic_triad() {
     // 0: any match.
     let (_s, mut c) = ucmd();
@@ -2763,4 +2804,75 @@ fn files_without_match_with_nothing_selectable() {
         .fails_with_code(2)
         .stdout_is("trees.txt\n")
         .stderr_contains("missing.txt: ");
+}
+
+#[test]
+fn null_data_anchors_cover_bre_ere_and_record_end() {
+    // BRE: `$` before alternation is a record anchor.
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-c", r"alpha$\|x"])
+        .pipe_in("alpha\nbeta\0")
+        .fails_with_code(1)
+        .stdout_only("0\n");
+
+    // BRE: `$` inside a group is a record anchor.
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-c", r"\(alpha$\)"])
+        .pipe_in("alpha\nbeta\0")
+        .fails_with_code(1)
+        .stdout_only("0\n");
+
+    // ERE: `^` must not match after an internal newline.
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-c", "-E", "^beta"])
+        .pipe_in("alpha\nbeta\0")
+        .fails_with_code(1)
+        .stdout_only("0\n");
+
+    // BRE: `$` must still match the actual record end.
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-c", "beta$"])
+        .pipe_in("alpha\nbeta\0")
+        .succeeds()
+        .stdout_only("1\n");
+
+    // ERE: `$` must still match the actual record end.
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-c", "-E", "beta$"])
+        .pipe_in("alpha\nbeta\0")
+        .succeeds()
+        .stdout_only("1\n");
+
+    // Perl: `$` must still match the actual record end.
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-c", "-P", "beta$"])
+        .pipe_in("alpha\nbeta\0")
+        .succeeds()
+        .stdout_only("1\n");
+}
+
+#[test]
+fn posix_bracket_backslash_is_literal() {
+    // GNU: [\] closes at the first ]; trailing {} is an invalid interval → exit 2
+    let (_s, mut c) = ucmd();
+    c.args(&["-c", "-E", r"a[\]{}"])
+        .pipe_in("a\\\n")
+        .fails_with_code(2);
+}
+
+#[test]
+#[ignore] // engine-level: POSIX literal backslash in classes not yet honored; see PR discussion
+fn posix_bracket_backslash_is_literal_under_null_data() {
+    // GNU: pattern valid, no match -> exit 1. We currently exit 2.
+    let (_s, mut c) = ucmd();
+    c.args(&["-c", "-z", "-E", r"a[\]$"])
+        .pipe_in("a\\\n\0")
+        .fails_with_code(1);
+}
+
+#[test]
+fn perl_bracket_backslash_still_escapes() {
+    // Contrast: with -P, [\]] escapes the ], so this matches
+    let (_s, mut c) = ucmd();
+    c.args(&["-c", "-P", r"a[\]]"]).pipe_in("a]\n").succeeds();
 }
