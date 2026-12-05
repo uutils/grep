@@ -2764,3 +2764,41 @@ fn files_without_match_with_nothing_selectable() {
         .stdout_is("trees.txt\n")
         .stderr_contains("missing.txt: ");
 }
+
+#[test]
+fn rejects_invalid_character_class_names() {
+    let cases = [
+        ("[[:word:]]", "Invalid character class name"),
+        ("[[:ascii:]]", "Invalid character class name"),
+        ("[[:^digit:]]", "Invalid character class name"),
+        ("[[::]]", "Invalid character class name"),
+        ("[[:digit]]", "Unmatched [, [^, [:, [., or [="),
+        ("[x[:]y]", "Unmatched [, [^, [:, [., or [="),
+        ("[[:]", "Unmatched [, [^, [:, [., or [="),
+        ("[[:a:b]", "Unmatched [, [^, [:, [., or [="),
+        ("[[.a]", "Unmatched [, [^, [:, [., or [="),
+        ("[[=a]", "Unmatched [, [^, [:, [., or [="),
+    ];
+    for (pattern, message) in cases {
+        for mode in ["-G", "-E"] {
+            let (scene, mut c) = ucmd();
+            scene.fixtures.write("input", "7\n:]\n");
+            c.args(&[mode, pattern, "input"])
+                .fails_with_code(2)
+                .no_stdout()
+                .stderr_contains(message);
+        }
+    }
+    // The twelve POSIX names and valid bracket subexpressions keep working.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("valid", "f\nz\n");
+    c.args(&["[[:xdigit:]]", "valid"])
+        .succeeds()
+        .stdout_only("f\n");
+
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("valid2", "a\nb\n");
+    c.args(&["[[.a.]][[=b=]]", "valid2"])
+        .fails_with_code(1)
+        .no_stdout();
+}
