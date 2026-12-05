@@ -2764,3 +2764,30 @@ fn files_without_match_with_nothing_selectable() {
         .stdout_is("trees.txt\n")
         .stderr_contains("missing.txt: ");
 }
+
+// GNU grep prints one line naming the unknown option (`unrecognized option
+// '--frobnicate'` for a long one, `invalid option -- 'j'` for a short one,
+// quoting the whole argument as typed), then the usage and help lines, and
+// exits 2 (#214).
+#[test]
+fn unknown_option_diagnostic() {
+    let (_s, mut c) = ucmd();
+    c.args(&["--no-such-flag-here", "q"])
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("grep: unrecognized option '--no-such-flag-here'")
+        .stderr_contains("Usage: grep [OPTION]... PATTERNS [FILE]...")
+        .stderr_contains("Try 'grep --help' for more information.");
+}
+
+#[test]
+fn unknown_option_diagnostic_short_and_value() {
+    let (_s, mut c) = ucmd();
+    c.args(&["-j", "q"])
+        .fails_with_code(2)
+        .stderr_contains("grep: invalid option -- 'j'");
+    let (_s, mut c) = ucmd();
+    c.args(&["--no-such-flag-here=1", "q"])
+        .fails_with_code(2)
+        .stderr_contains("grep: unrecognized option '--no-such-flag-here=1'");
+}
