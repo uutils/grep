@@ -124,7 +124,7 @@ pub struct Config<'a> {
     pub has_context: bool,
 
     // Matcher
-    pub patterns: &'a [&'a str],
+    pub patterns: &'a [&'a [u8]],
     pub regex_mode: RegexMode,
     pub ignore_case: bool,
     pub invert_match: bool,
@@ -160,17 +160,28 @@ fn read_error(label: impl std::fmt::Display, err: &std::io::Error) -> Box<dyn UE
 /// Read a file named by `-f` or `--exclude-from`, where `-` means standard
 /// input. An unreadable file is mapped to the usage error here so both callers
 /// can simply use `?`.
-fn read_pattern_file(path: &OsStr) -> UResult<String> {
+fn read_pattern_file_bytes(path: &OsStr) -> UResult<Vec<u8>> {
     let (label, contents) = if path == "-" {
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         (
             std::borrow::Cow::Borrowed("(standard input)"),
-            std::io::stdin().read_to_string(&mut buf).map(|_| buf),
+            std::io::stdin().read_to_end(&mut buf).map(|_| buf),
         )
     } else {
-        (path.to_string_lossy(), std::fs::read_to_string(path))
+        (path.to_string_lossy(), std::fs::read(path))
     };
     contents.map_err(|err| read_error(label, &err))
+}
+
+/// Like [`read_pattern_file_bytes`], for callers that need text.
+fn read_pattern_file(path: &OsStr) -> UResult<String> {
+    String::from_utf8(read_pattern_file_bytes(path)?).map_err(|_| {
+        let err = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        );
+        read_error(path.to_string_lossy(), &err)
+    })
 }
 
 #[uucore::main(no_signals)]
@@ -273,18 +284,18 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let mut patterns = Vec::new();
     {
         for expr in regexp {
-            for line in expr.split('\n') {
+            for line in expr.as_bytes().split(|&b| b == b'\n') {
                 patterns.push(line);
             }
         }
 
         for path in file_pattern {
-            pattern_strings.push(read_pattern_file(path)?);
+            pattern_strings.push(read_pattern_file_bytes(path)?);
         }
         for contents in &pattern_strings {
             if !contents.is_empty() {
-                let body = contents.strip_suffix('\n').unwrap_or(contents);
-                for line in body.split('\n') {
+                let body = contents.strip_suffix(b"\n").unwrap_or(contents);
+                for line in body.split(|&b| b == b'\n') {
                     patterns.push(line);
                 }
             }
@@ -294,7 +305,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             let pat = pos
                 .to_str()
                 .ok_or_else(|| USimpleError::new(2, "pattern must be valid UTF-8".to_string()))?;
-            for line in pat.split('\n') {
+            for line in pat.as_bytes().split(|&b| b == b'\n') {
                 patterns.push(line);
             }
         }

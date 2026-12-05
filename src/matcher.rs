@@ -276,15 +276,15 @@ fn utf8_char_step(line: &[u8], start: usize) -> usize {
 /// are not valid UTF-8: an ASCII byte can never be part of a multi-byte sequence,
 /// so its presence is unambiguous. In the regex modes we also require that no
 /// byte could ever act as a metacharacter; under `-F` the text is literal as-is.
-fn plain_literal(pattern: &str, ignore_case: bool, mode: RegexMode) -> Option<Vec<u8>> {
+fn plain_literal(pattern: &[u8], ignore_case: bool, mode: RegexMode) -> Option<Vec<u8>> {
     if ignore_case || pattern.is_empty() || !pattern.is_ascii() {
         return None;
     }
     // Every byte that carries special meaning in any of our regex syntaxes.
     // A needle without these reads the same as a literal in Basic/Extended/Perl.
     const SPECIAL: &[u8] = b".*[]^$\\+?{}()|";
-    let plain = mode == RegexMode::Fixed || !pattern.bytes().any(|b| SPECIAL.contains(&b));
-    plain.then(|| pattern.as_bytes().to_vec())
+    let plain = mode == RegexMode::Fixed || !pattern.iter().any(|b| SPECIAL.contains(b));
+    plain.then(|| pattern.to_vec())
 }
 
 struct CompiledPattern {
@@ -297,7 +297,16 @@ struct CompiledPattern {
 }
 
 impl CompiledPattern {
-    fn compile(pattern: &str, config: &Config) -> UResult<Self> {
+    fn compile(pattern: &[u8], config: &Config) -> UResult<Self> {
+        // Only fixed strings can be matched as raw bytes; a regex needs text,
+        // and so does case folding.
+        let text = std::str::from_utf8(pattern);
+        if text.is_err() && (config.regex_mode != RegexMode::Fixed || config.ignore_case) {
+            return Err(USimpleError::new(
+                2,
+                "stream did not contain valid UTF-8".to_string(),
+            ));
+        }
         let mut syntax = *match config.regex_mode {
             RegexMode::Fixed => Syntax::asis(),
             RegexMode::Basic => Syntax::grep(),
@@ -318,7 +327,7 @@ impl CompiledPattern {
         }
 
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
-            && has_confusing_bracket(pattern.as_bytes())
+            && has_confusing_bracket(pattern)
         {
             return Err(USimpleError::new(
                 2,
@@ -326,7 +335,7 @@ impl CompiledPattern {
             ));
         }
 
-        if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern.as_bytes()) {
+        if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern) {
             return Err(USimpleError::new(
                 2,
                 "Invalid content of \\{\\}".to_string(),
@@ -334,14 +343,15 @@ impl CompiledPattern {
         }
 
         let mut normalized_pattern = None;
-        let pattern = if config.regex_mode == RegexMode::Extended {
-            if let Some((op, rest)) = strip_leading_repeat_operator(pattern) {
-                show_warning!("{op} at start of expression");
-                normalized_pattern = Some(rest.to_string());
+        let pattern = match text {
+            Ok(text) if config.regex_mode == RegexMode::Extended => {
+                if let Some((op, rest)) = strip_leading_repeat_operator(text) {
+                    show_warning!("{op} at start of expression");
+                    normalized_pattern = Some(rest.to_string());
+                }
+                normalized_pattern.as_deref().unwrap_or(text).as_bytes()
             }
-            normalized_pattern.as_deref().unwrap_or(pattern)
-        } else {
-            pattern
+            _ => pattern,
         };
 
         if config.regex_mode == RegexMode::Perl {
@@ -370,7 +380,7 @@ impl CompiledPattern {
         }
 
         fn compile_with(
-            pattern: &str,
+            pattern: &[u8],
             syntax: &Syntax,
             options: RegexOptions,
         ) -> UResult<OnigRegex> {
@@ -380,7 +390,11 @@ impl CompiledPattern {
                 // echoed), so translate this code to match its diagnostic.
                 let message = match err.code {
                     ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => "Invalid range end".to_string(),
-                    _ => format!("invalid pattern \"{pattern}\": {}", err.message),
+                    _ => format!(
+                        "invalid pattern \"{}\": {}",
+                        String::from_utf8_lossy(pattern),
+                        err.message
+                    ),
                 };
                 USimpleError::new(2, message)
             })
@@ -432,8 +446,7 @@ unsafe impl Send for OnigRegex {}
 unsafe impl Sync for OnigRegex {}
 
 impl OnigRegex {
-    fn compile(pattern: &str, syntax: &Syntax, options: RegexOptions) -> Result<Self, OnigError> {
-        let pattern = pattern.as_bytes();
+    fn compile(pattern: &[u8], syntax: &Syntax, options: RegexOptions) -> Result<Self, OnigError> {
         let mut raw = null_mut();
         let mut error = onig_sys::OnigErrorInfo {
             enc: null_mut(),
@@ -751,7 +764,7 @@ mod tests {
     }
 
     fn lit(p: &str, ic: bool, mode: RegexMode) -> Option<Vec<u8>> {
-        plain_literal(p, ic, mode)
+        plain_literal(p.as_bytes(), ic, mode)
     }
 
     #[test]
