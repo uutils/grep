@@ -86,11 +86,43 @@ fn ere_metacharacters(#[case] args: &[&str], #[case] input: &str, #[case] expect
 }
 
 #[test]
+fn regex_syntax_errors_use_gnu_messages() {
+    let cases: [(&[&str], &str); 18] = [
+        (&["[x"], "Unmatched [, [^, [:, [., or [="),
+        (&["[[:alpha:]"], "Unmatched [, [^, [:, [., or [="),
+        (&["a["], "Invalid regular expression"),
+        (&["[^"], "Invalid regular expression"),
+        (&["[["], "Unmatched [, [^, [:, [., or [="),
+        (&["a[["], "Unmatched [, [^, [:, [., or [="),
+        (&["[a["], "Unmatched [, [^, [:, [., or [="),
+        (&["[^["], "Unmatched [, [^, [:, [., or [="),
+        (&["\\(x"], "Unmatched ( or \\("),
+        (&["-E", "(x"], "Unmatched ( or \\("),
+        (&["x\\)"], "Unmatched ) or \\)"),
+        (&["x\\"], "Trailing backslash"),
+        (&["-E", "x\\"], "Trailing backslash"),
+        (&["x\\{1"], "Unmatched \\{"),
+        (&["x\\{a\\}"], "Invalid content of \\{\\}"),
+        (&["\\(a\\)\\2"], "Invalid back reference"),
+        (&["-E", "(a)\\2"], "Invalid back reference"),
+        (&["[b-a]"], "Invalid range end"),
+    ];
+    for (args, message) in cases {
+        let (_s, mut c) = ucmd();
+        c.args(args)
+            .pipe_in("x\n")
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_is(format!("grep: {message}\n"));
+    }
+}
+
+#[test]
 fn ere_invalid_pattern_is_error() {
     let (_s, mut c) = ucmd();
     c.args(&["-E", "["])
         .fails_with_code(2)
-        .stderr_contains("invalid pattern");
+        .stderr_is("grep: Invalid regular expression\n");
 }
 
 #[test]
@@ -620,7 +652,7 @@ fn max_count() {
     let (_s, mut c) = ucmd();
     c.args(&["-m", "0", "-e", "["])
         .fails_with_code(2)
-        .stderr_contains("invalid pattern");
+        .stderr_contains("Invalid regular expression");
 
     // -A trailing context still printed after the cutoff.
     let (_s, mut c) = ucmd();
@@ -804,7 +836,7 @@ fn inverted_empty_pattern_short_circuits() {
         .pipe_in("a\n")
         .fails_with_code(2)
         .no_stdout()
-        .stderr_contains("invalid pattern");
+        .stderr_contains("Invalid regular expression");
 }
 
 #[test]
