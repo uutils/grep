@@ -2850,3 +2850,29 @@ fn null_data_anchors_cover_bre_ere_and_record_end() {
         .succeeds()
         .stdout_only("1\n");
 }
+
+#[test]
+fn posix_bracket_backslash_is_literal() {
+    // GNU: [\] closes at the first ]; trailing {} is an invalid interval → exit 2
+    let (_s, mut c) = ucmd();
+    c.args(&["-c", "-E", r"a[\]{}"])
+        .pipe_in("a\\\n")
+        .fails_with_code(2);
+}
+
+#[test]
+fn posix_bracket_backslash_is_literal_under_null_data() {
+    // GNU: pattern is valid (class=[\] then $), no match → exit 1
+    // (before the fix we errored with exit 2 — this is the discriminator)
+    let (_s, mut c) = ucmd();
+    c.args(&["-c", "-z", "-E", r"a[\]$"])
+        .pipe_in("a\\\n\0")
+        .fails();
+}
+
+#[test]
+fn perl_bracket_backslash_still_escapes() {
+    // Contrast: with -P, [\]] escapes the ], so this matches
+    let (_s, mut c) = ucmd();
+    c.args(&["-c", "-P", r"a[\]]"]).pipe_in("a]\n").succeeds();
+}
