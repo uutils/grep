@@ -378,8 +378,8 @@ impl CompiledPattern {
         // existing non-DOTALL behavior. The GNU `pcre-context` test documents
         // this as current behavior until PCRE2.
         if config.null_data && matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
-        syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_NOT_NEWLINE_IN_NEGATIVE_CC);
-        options |= RegexOptions::REGEX_OPTION_MULTILINE | RegexOptions::REGEX_OPTION_SINGLELINE;
+            syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_NOT_NEWLINE_IN_NEGATIVE_CC);
+            options |= RegexOptions::REGEX_OPTION_MULTILINE | RegexOptions::REGEX_OPTION_SINGLELINE;
         }
 
         fn compile_with(
@@ -613,7 +613,9 @@ fn has_empty_interval(pattern: &[u8]) -> bool {
                 continue;
             }
             b'[' => {
-                i = scan_bracket(pattern, i + 1).1.unwrap_or(pattern.len());
+                i = scan_bracket(pattern, i + 1, false)
+                    .1
+                    .unwrap_or(pattern.len());
                 after_atom = true;
                 continue;
             }
@@ -640,7 +642,7 @@ fn has_confusing_bracket(pattern: &[u8]) -> bool {
         match pattern[i] {
             b'\\' => i += 2,
             b'[' => {
-                let (confusing, next) = scan_bracket(pattern, i + 1);
+                let (confusing, next) = scan_bracket(pattern, i + 1, false);
                 if confusing {
                     return true;
                 }
@@ -668,7 +670,7 @@ fn normalize_null_data_posix_dollar_anchors(pattern: &str, basic: bool) -> Strin
 
             // Skip an entire bracket expression.
             b'[' => {
-                let (_, Some(end)) = scan_bracket(bytes, i + 1) else {
+                let (_, Some(end)) = scan_bracket(bytes, i + 1, false) else {
                     break;
                 };
                 i = end;
@@ -725,7 +727,7 @@ fn normalize_null_data_perl_dollar_anchors(pattern: &str) -> String {
                 }
             }
             b'[' if !in_quote => {
-                let (_, Some(end)) = scan_bracket(bytes, i + 1) else {
+                let (_, Some(end)) = scan_bracket(bytes, i + 1, true) else {
                     break;
                 };
                 i = end;
@@ -746,7 +748,7 @@ fn normalize_null_data_perl_dollar_anchors(pattern: &str) -> String {
 /// Scan the body of a bracket expression starting at `start` (just past the
 /// `[`). Returns whether it is a misspelled character class and the index just
 /// past its closing `]`.
-fn scan_bracket(pattern: &[u8], start: usize) -> (bool, Option<usize>) {
+fn scan_bracket(pattern: &[u8], start: usize, perl_escapes: bool) -> (bool, Option<usize>) {
     const FIRST_IS_COLON: u8 = 1;
     const LAST_IS_COLON: u8 = 2;
     const HAS_OTHER: u8 = 4;
@@ -765,7 +767,11 @@ fn scan_bracket(pattern: &[u8], start: usize) -> (bool, Option<usize>) {
     while i < pattern.len() {
         let c = pattern[i];
         if c == b'\\' {
-            i = (i + 2).min(pattern.len());
+            if perl_escapes {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
         // A `]` right at the start of the body is an ordinary character.
