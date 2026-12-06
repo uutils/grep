@@ -158,7 +158,10 @@ fn unknown_option_diagnostic(arg: &str) -> String {
         format!("unrecognized option '--{long}'")
     } else {
         let flags = arg.strip_prefix('-').unwrap_or(arg);
-        format!("invalid option -- '{}'", flags.chars().next().unwrap_or('-'))
+        format!(
+            "invalid option -- '{}'",
+            flags.chars().next().unwrap_or('-')
+        )
     };
     format!(
         "{option}\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information."
