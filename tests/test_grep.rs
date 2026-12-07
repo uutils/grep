@@ -2652,6 +2652,84 @@ fn ere_trailing_backslash_is_error() {
         .no_stdout();
 }
 
+// A byte that does not start a valid character is not a character, so nothing
+// matches it. The input also has truncated sequences, inside and at the end of a line.
+#[rstest]
+#[case::dot(&["z.z"], b"z\xe4\xb8\xadz\n")]
+#[case::not_space(&["-E", r"z\Sz"], b"z\xe4\xb8\xadz\n")]
+#[case::negated_bracket(&["z[^a]z"], b"z\xe4\xb8\xadz\n")]
+#[case::perl(&["-P", "z.z"], b"z\xe4\xb8\xadz\n")]
+#[case::after_truncated(&["-o", ".k"], b"ok\n")]
+#[case::whole_line(&["-v", "-x", "--regexp=.*"], b"z\xffz\nz\xc0\x80z\nz\xe4z\nq\xe4\xb8\n")]
+fn invalid_utf8_is_not_a_character(#[case] args: &[&str], #[case] expected: &[u8]) {
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write_bytes(
+        "in",
+        b"ok\nz\xffz\nz\xc0\x80z\nz\xe4z\nz\xe4\xb8\xadz\nq\xe4\xb8\n",
+    );
+    c.env("LC_ALL", "C.UTF-8")
+        .arg("-a")
+        .args(args)
+        .arg("in")
+        .succeeds()
+        .stdout_only_bytes(expected);
+}
+
+#[rstest]
+#[case::line_start(&["^b"], "")]
+#[case::line_end(&["a$"], "")]
+#[case::buffer_start(&[r"\`b"], "")]
+#[case::buffer_end(&[r"a\'"], "")]
+#[case::record_end(&["-z", "a$"], "")]
+#[case::lookbehind(&["-P", "(?<=.)b"], "")]
+#[case::word_start(&["-o", "-P", r"\bb"], "b\n")]
+#[case::first_run(&["-o", "^a.*"], "a\n")]
+#[case::last_run(&["-o", ".*b$"], "b\n")]
+fn assertions_next_to_invalid_utf8(#[case] args: &[&str], #[case] expected: &str) {
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .arg("-a")
+        .args(args)
+        .pipe_in(&b"a\xffb\n"[..]);
+    if expected.is_empty() {
+        c.fails_with_code(1).no_output();
+    } else {
+        c.succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
+fn only_matching_on_many_invalid_utf8_bytes_stays_linear() {
+    // Looking each match up from the first run again would take minutes.
+    let runs = 200_000;
+    let input = b"a\xff".repeat(runs);
+    let expected = "a\n".repeat(runs);
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["-a", "-o", "a"])
+        .pipe_in(input.clone())
+        .succeeds()
+        .stdout_only(&expected);
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["-a", "-o", "-e", "a", "-e", "b"])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(&expected);
+}
+
+#[test]
+fn ascii_and_utf8_lines_around_invalid_lines_keep_their_matches() {
+    // Lines with and without invalid bytes, ASCII and multibyte, in one input.
+    let input = &b"abc\nz\xffz\ncaf\xc3\xa9 z.z\nz\xc3\xa9z\nxyz\n"[..];
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["-a", "-n", "z.z"])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only("3:caf\u{e9} z.z\n4:z\u{e9}z\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_pattern_file_name_and_label() {
