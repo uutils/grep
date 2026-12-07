@@ -75,22 +75,23 @@ impl<'a> Matcher<'a> {
         let mut any_seen = false;
         let mut any_selected = false;
         let segments = self.segments(line);
-        let positions: Vec<_> = MatchIter::new(&self.patterns, line, segments.as_deref())
-            .filter(|&(start, end)| {
-                any_seen = true;
-                // Drop matches that don't span the whole line if `-x` was requested.
-                if self.config.line_regexp && !(start == 0 && end == line.len()) {
-                    return false;
-                }
-                // Drop matches that aren't word matches if `-w` was requested.
-                if self.config.word_regexp && !self.is_word_match(line, start, end) {
-                    return false;
-                }
-                any_selected = true;
-                // Drop zero-length matches from the output.
-                start != end
-            })
-            .collect();
+        let positions: Vec<_> =
+            MatchIter::new(&self.patterns, line, segments.as_deref(), self.byte_locale)
+                .filter(|&(start, end)| {
+                    any_seen = true;
+                    // Drop matches that don't span the whole line if `-x` was requested.
+                    if self.config.line_regexp && !(start == 0 && end == line.len()) {
+                        return false;
+                    }
+                    // Drop matches that aren't word matches if `-w` was requested.
+                    if self.config.word_regexp && !self.is_word_match(line, start, end) {
+                        return false;
+                    }
+                    any_selected = true;
+                    // Drop zero-length matches from the output.
+                    start != end
+                })
+                .collect();
 
         let raw_matched = if self.config.line_regexp || self.config.word_regexp {
             // -w / -x are authoritative once matches are filtered. Zero-length
@@ -183,6 +184,7 @@ impl<'a> MatchIter<'a> {
         patterns: &'a [CompiledPattern],
         line: &'a [u8],
         segments: Option<&'a [(usize, usize)]>,
+        byte_locale: bool,
     ) -> Self {
         Self {
             cursors: patterns
@@ -192,6 +194,7 @@ impl<'a> MatchIter<'a> {
                         pattern,
                         line,
                         segments,
+                        byte_locale,
                         offset: 0,
                         segment: 0,
                         pending: None,
@@ -240,6 +243,7 @@ struct Cursor<'a> {
     line: &'a [u8],
     /// Valid-UTF-8 runs of `line`, `None` when the whole line is valid.
     segments: Option<&'a [(usize, usize)]>,
+    byte_locale: bool,
     /// Where the next `search_leftmost` call should start.
     offset: usize,
     /// Index of the first segment that can still hold a match; offsets only
@@ -268,10 +272,12 @@ impl Cursor<'_> {
             .longest_end_at(self.line, self.segments, start, self.segment)
             .unwrap_or(leftmost_end);
         // Advance the next search past the match we just found.
-        // Zero-length matches advance past the current character to avoid
-        // spinning forever and to prevent resuming in the middle of a multi-byte sequence.
+        // Zero-length matches advance past one character to avoid spinning
+        // forever. In a byte locale, every byte is a character.
         self.offset = if end > start {
             end
+        } else if self.byte_locale {
+            start + 1
         } else {
             start + utf8_char_step(self.line, start)
         };
@@ -388,6 +394,13 @@ impl CompiledPattern {
             pattern
         };
 
+        let null_data_normalized = if config.null_data {
+            Some(normalize_null_data_dollar(pattern, config.regex_mode))
+        } else {
+            None
+        };
+        let pattern = null_data_normalized.as_deref().unwrap_or(pattern);
+
         if config.regex_mode == RegexMode::Perl {
             // GNU grep supports `(?P<name>...)`.
             // Unfortunately, the onig crate defines the OP2 flag without the
@@ -408,9 +421,15 @@ impl CompiledPattern {
         // for `.` and negated bracket expressions `[^...]`, but PCRE keeps its
         // existing non-DOTALL behavior. The GNU `pcre-context` test documents
         // this as current behavior until PCRE2.
-        if config.null_data && matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
-            options |= RegexOptions::REGEX_OPTION_MULTILINE;
-            syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_NOT_NEWLINE_IN_NEGATIVE_CC);
+        if config.null_data {
+            options |= RegexOptions::REGEX_OPTION_SINGLELINE;
+            if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
+                options |= RegexOptions::REGEX_OPTION_MULTILINE;
+                syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_NOT_NEWLINE_IN_NEGATIVE_CC);
+            }
+            if config.regex_mode != RegexMode::Fixed {
+                syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_AZ_BUF_ANCHOR);
+            }
         }
 
         fn compile_with(
@@ -865,6 +884,85 @@ fn find_bracket_subexpr_end(pattern: &[u8], start: usize, delimiter: u8) -> Opti
     (start..pattern.len().saturating_sub(1))
         .find(|&i| pattern[i] == delimiter && pattern[i + 1] == b']')
         .map(|i| i + 2)
+}
+
+/// Under `-z`, GNU grep's `$` matches only at the very end of the record, but
+/// Oniguruma's `$` also matches before a final newline. Rewrite anchor `$` to `\z`.
+fn normalize_null_data_dollar(pattern: &str, mode: RegexMode) -> String {
+    if mode == RegexMode::Fixed || !pattern.contains(['$', '\\']) {
+        return pattern.to_string();
+    }
+
+    let bytes = pattern.as_bytes();
+    let mut out = Vec::with_capacity(pattern.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if mode == RegexMode::Perl && bytes.get(i + 1) == Some(&b'Q') => {
+                // `\Q...\E` is literal text: copy it untouched.
+                let end = pattern[i..].find("\\E").map_or(bytes.len(), |n| i + n + 2);
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+            }
+            b'\\' => {
+                // Outside -P, `\A`, `\Z` and `\z` are plain letters; the `\z` operator
+                // is enabled only for the rewrite.
+                let next = bytes.get(i + 1);
+                if mode == RegexMode::Perl || !matches!(next, Some(b'A' | b'Z' | b'z')) {
+                    out.push(b'\\');
+                }
+                i += 1;
+                if i < bytes.len() {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'[' => {
+                let end = bracket_end(bytes, i + 1, mode);
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+            }
+            b'$' => {
+                let is_anchor = mode != RegexMode::Basic || {
+                    let rest = &bytes[i + 1..];
+                    rest.is_empty() || rest.starts_with(b"\\)") || rest.starts_with(b"\\|")
+                };
+                out.extend_from_slice(if is_anchor { b"\\z" } else { b"\\$" });
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+
+    // Only ASCII bytes were inserted or removed, so the result is still UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| pattern.to_string())
+}
+
+/// Index just past the `]` closing the bracket expression whose body starts at `start`.
+fn bracket_end(pattern: &[u8], start: usize, mode: RegexMode) -> usize {
+    if mode != RegexMode::Perl {
+        return scan_bracket(pattern, start).1;
+    }
+    // PCRE: a backslash escapes the next byte, and a leading `]` is literal.
+    let mut i = start;
+    if pattern.get(i) == Some(&b'^') {
+        i += 1;
+    }
+    let body_start = i;
+    while i < pattern.len() {
+        match pattern[i] {
+            b']' if i != body_start => return i + 1,
+            b'\\' => i += 2,
+            b'[' if pattern.get(i + 1) == Some(&b':') => {
+                i = find_bracket_subexpr_end(pattern, i + 2, b':').unwrap_or(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    pattern.len()
 }
 
 #[cfg(test)]

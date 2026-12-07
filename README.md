@@ -58,7 +58,8 @@ This project uses [pre-commit](https://pre-commit.com); run `pre-commit install`
 
 ## Known Issues
 
-* Only the `C` and `POSIX` locales (from `LC_ALL`, `LC_CTYPE` or `LANG`) are taken into account: they match single bytes. Every other locale is handled as UTF-8, and a match on a line that is not valid UTF-8 makes the file binary
+* Does not take `LANG`, etc., into account for handling file encodings (non-UTF8 matches are treated as binary)
+* `LC_ALL`, `LC_CTYPE` and `LANG` are read only to tell the `C` and `POSIX` locales (matched as single bytes) from everything else (matched as UTF-8); other locales and their collation are not supported
 * No localization support yet
 * Performances need to be improved
 
