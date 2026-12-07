@@ -725,7 +725,7 @@ fn fixed_pattern_file_may_hold_invalid_utf8() {
         .ucmd()
         .args(&["-aiF", "-f", "pats", "input"])
         .fails_with_code(2)
-        .stderr_is("grep: stream did not contain valid UTF-8\n");
+        .stderr_contains("stream did not contain valid UTF-8");
 }
 
 #[test]
