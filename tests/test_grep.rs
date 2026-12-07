@@ -2886,6 +2886,7 @@ fn null_data_anchors_are_record_anchors() {
 
     let (_s, mut c) = ucmd();
     c.args(&["-z", "-P", "[abc$"]).fails_with_code(2);
+}
 
 // GNU grep prints one line naming the unknown option (`unrecognized option
 // '--frobnicate'` for a long one, `invalid option -- 'j'` for a short one,
