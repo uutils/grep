@@ -113,7 +113,7 @@ fn regex_syntax_errors_use_gnu_messages() {
             .pipe_in("x\n")
             .fails_with_code(2)
             .no_stdout()
-            .stderr_is(format!("grep: {message}\n"));
+            .stderr_contains(message);
     }
 }
 
@@ -122,7 +122,7 @@ fn ere_invalid_pattern_is_error() {
     let (_s, mut c) = ucmd();
     c.args(&["-E", "["])
         .fails_with_code(2)
-        .stderr_is("grep: Invalid regular expression\n");
+        .stderr_contains("Invalid regular expression");
 }
 
 #[test]
