@@ -7,8 +7,11 @@ use crate::{Config, RegexMode};
 use memchr::memmem;
 use onig::{RegexOptions, Region, SearchOptions, Syntax, SyntaxBehavior, SyntaxOperator};
 use onig_sys::{
-    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding,
-    OnigEncodingASCII, OnigEncodingUTF8,
+    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, ONIGERR_END_PATTERN_AT_ESCAPE,
+    ONIGERR_END_PATTERN_WITH_UNMATCHED_PARENTHESIS, ONIGERR_INVALID_BACKREF,
+    ONIGERR_INVALID_REPEAT_RANGE_PATTERN, ONIGERR_PREMATURE_END_OF_CHAR_CLASS,
+    ONIGERR_UNDEFINED_GROUP_REFERENCE, ONIGERR_UNMATCHED_CLOSE_PARENTHESIS,
+    OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding, OnigEncodingASCII, OnigEncodingUTF8,
 };
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -406,25 +409,27 @@ impl CompiledPattern {
 
         fn compile_with(
             pattern: &str,
+            mode: RegexMode,
             syntax: &Syntax,
             options: RegexOptions,
             encoding: OnigEncoding,
         ) -> UResult<OnigRegex> {
             OnigRegex::compile(pattern, syntax, options, encoding).map_err(|err| {
-                // A reversed range like `[b-a]` is ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS.
-                // GNU grep reports it simply as "Invalid range end" (no pattern
-                // echoed), so translate this code to match its diagnostic.
-                let message = match err.code {
-                    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => "Invalid range end".to_string(),
-                    _ => format!("invalid pattern \"{pattern}\": {}", err.message),
-                };
+                // GNU grep reports syntax errors with its own short messages
+                // (no pattern echoed), so translate the codes it has one for.
+                let message = gnu_syntax_error(err.code, pattern, mode).map_or_else(
+                    || format!("invalid pattern \"{pattern}\": {}", err.message),
+                    str::to_string,
+                );
                 USimpleError::new(2, message)
             })
         }
 
-        let leftmost = compile_with(pattern, &syntax, options, encoding)?;
+        let mode = config.regex_mode;
+        let leftmost = compile_with(pattern, mode, &syntax, options, encoding)?;
         let longest_anchored = compile_with(
             pattern,
+            mode,
             &syntax,
             options | RegexOptions::REGEX_OPTION_FIND_LONGEST,
             encoding,
@@ -603,6 +608,61 @@ fn onig_error_message(code: i32, info: *const onig_sys::OnigErrorInfo) -> String
     let mut buff = [0; onig_sys::ONIG_MAX_ERROR_MESSAGE_LEN as usize];
     let len = unsafe { onig_sys::onig_error_code_to_str(buff.as_mut_ptr(), code, info) };
     String::from_utf8_lossy(&buff[..len as usize]).into_owned()
+}
+
+/// GNU grep's message for an Oniguruma syntax error in a basic or extended
+/// pattern, or `None` when there is no known equivalent (and under `-P`, whose
+/// errors GNU takes from PCRE).
+fn gnu_syntax_error(code: i32, pattern: &str, mode: RegexMode) -> Option<&'static str> {
+    if !matches!(mode, RegexMode::Basic | RegexMode::Extended) {
+        return None;
+    }
+    match code {
+        ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => Some("Invalid range end"),
+        // A bracket opened at the very end of the pattern is reported
+        // differently from one that is merely never closed.
+        ONIGERR_PREMATURE_END_OF_CHAR_CLASS if bracket_opens_at_end(pattern.as_bytes()) => {
+            Some("Invalid regular expression")
+        }
+        ONIGERR_PREMATURE_END_OF_CHAR_CLASS => Some("Unmatched [, [^, [:, [., or [="),
+        ONIGERR_END_PATTERN_WITH_UNMATCHED_PARENTHESIS => Some("Unmatched ( or \\("),
+        ONIGERR_UNMATCHED_CLOSE_PARENTHESIS => Some("Unmatched ) or \\)"),
+        ONIGERR_END_PATTERN_AT_ESCAPE => Some("Trailing backslash"),
+        ONIGERR_INVALID_BACKREF | ONIGERR_UNDEFINED_GROUP_REFERENCE => {
+            Some("Invalid back reference")
+        }
+        ONIGERR_INVALID_REPEAT_RANGE_PATTERN if mode == RegexMode::Basic => {
+            if pattern
+                .rsplit_once("\\{")
+                .is_some_and(|(_, tail)| tail.contains("\\}"))
+            {
+                Some("Invalid content of \\{\\}")
+            } else {
+                Some("Unmatched \\{")
+            }
+        }
+        _ => None,
+    }
+}
+
+/// True when the pattern ends with a `[` or `[^` that itself opens a bracket
+/// expression, as opposed to one inside a bracket expression opened earlier.
+fn bracket_opens_at_end(pattern: &[u8]) -> bool {
+    let mut i = 0;
+    while i < pattern.len() {
+        match pattern[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                let rest = &pattern[i + 1..];
+                if rest.is_empty() || rest == b"^" {
+                    return true;
+                }
+                i = scan_bracket(pattern, i + 1).1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn strip_leading_repeat_operator(pattern: &str) -> Option<(&'static str, &str)> {
