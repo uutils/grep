@@ -578,7 +578,10 @@ impl<'a> Searcher<'a> {
 
             // Any null byte flips us into binary mode.
             if !self.session_mark_binary_if(|| memchr(0, line).is_some()) {
-                return Ok(false);
+                // `-I`: the file counts as having no match, but `-c` and `-L`
+                // still report it.
+                self.session_match_count = 0;
+                return self.session_finalize(path);
             }
 
             if let Some(positions) = self.session_match_line(line) {
