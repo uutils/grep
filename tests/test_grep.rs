@@ -2565,6 +2565,19 @@ fn ere_empty_interval_is_error(
         .stderr_contains("Invalid content of \\{\\}");
 }
 
+#[rstest]
+fn ere_interval_with_two_commas_is_error(
+    #[values("a{1,2,3}", "a{1,2,}", "a{1,2,3", "(a){,,}", "[a]{1,2,3}")] pattern: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", pattern])
+        .pipe_in("aa\n")
+        .ignore_stdin_write_error()
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("Invalid content of \\{\\}");
+}
+
 // A brace that cannot start an interval stays literal.
 #[rstest]
 fn ere_brace_without_interval_is_literal(
