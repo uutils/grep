@@ -711,6 +711,24 @@ fn empty_pattern_file_does_not_open_input(#[values("-G", "-E", "-F")] syntax: &s
 }
 
 #[test]
+fn fixed_pattern_file_may_hold_invalid_utf8() {
+    // -F matches bytes, so a pattern file need not be valid UTF-8.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write_bytes("pats", b"\xff\n");
+    scene.fixtures.write_bytes("input", b"a\xffb\nzz\n");
+    c.args(&["-aF", "-f", "pats", "input"])
+        .succeeds()
+        .stdout_only_bytes(b"a\xffb\n");
+
+    // Case folding needs text: report it rather than silently miss.
+    scene
+        .ucmd()
+        .args(&["-aiF", "-f", "pats", "input"])
+        .fails_with_code(2)
+        .stderr_contains("stream did not contain valid UTF-8");
+}
+
+#[test]
 fn empty_pattern_file_matches_nothing() {
     // An empty pattern list matches no line, so grep exits without reading its
     // inputs; the harness's write to stdin races grep's exit and may fail with EPIPE.
