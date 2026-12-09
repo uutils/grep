@@ -333,6 +333,9 @@ impl CompiledPattern {
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
             // GNU grep supports \` and \' as buffer anchors in BRE and ERE.
             syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_GNU_BUF_ANCHOR);
+            // POSIX: a backslash inside a bracket expression is an ordinary
+            // character, so `[\]` is a class holding one backslash.
+            syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
         }
         if config.regex_mode == RegexMode::Extended {
             // GNU grep -E reads an unmatched `)` as a literal.

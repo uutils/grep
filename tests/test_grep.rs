@@ -85,6 +85,21 @@ fn ere_metacharacters(#[case] args: &[&str], #[case] input: &str, #[case] expect
     c.args(args).pipe_in(input).succeeds().stdout_only(expected);
 }
 
+#[rstest]
+#[case::basic_alone(&[r"[\]"], "a\\b\nab\n", "a\\b\n")]
+#[case::extended_alone(&["-E", r"[\]"], "a\\b\nab\n", "a\\b\n")]
+#[case::followed_by_letter(&["-E", r"[\n]"], "a\\b\nn\nab\n", "a\\b\nn\n")]
+#[case::negated(&["-o", r"[^\]*"], "a\\b\n", "a\nb\n")]
+#[case::closing_bracket_after(&["-E", r"[\]x]"], "\\x]\n]x\n", "\\x]\n")]
+fn backslash_in_bracket_is_literal(
+    #[case] args: &[&str],
+    #[case] input: &str,
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.args(args).pipe_in(input).succeeds().stdout_only(expected);
+}
+
 #[test]
 fn ere_invalid_pattern_is_error() {
     let (_s, mut c) = ucmd();
