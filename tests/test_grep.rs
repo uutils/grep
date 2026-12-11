@@ -2750,6 +2750,56 @@ fn only_matching_empty_match_does_not_split_utf8() {
         ));
 }
 
+#[test]
+fn byte_locales_match_single_bytes() {
+    // An empty match advances one byte, so the second byte of `é` is still tried.
+    for locale in ["C", "POSIX"] {
+        let (_s, mut c) = ucmd();
+        c.env("LC_ALL", locale)
+            .args(&["-ob", r"x*\|[^ü]"])
+            .pipe_in("é\n")
+            .succeeds()
+            .stdout_only_bytes(&b"1:\xa9\n"[..]);
+    }
+
+    // In C and POSIX every byte is a character, so `.` matches one byte of `é`.
+    for locale in ["C", "POSIX"] {
+        let (_s, mut c) = ucmd();
+        c.env("LC_ALL", locale)
+            .env("LC_CTYPE", "C.UTF-8")
+            .env("LANG", "C.UTF-8")
+            .args(&["-o", "caf."])
+            .pipe_in("caf\u{e9}\n")
+            .succeeds()
+            .stdout_only_bytes(&b"caf\xc3\n"[..]);
+
+        let (_s, mut c) = ucmd();
+        c.env("LC_ALL", "")
+            .env("LC_CTYPE", locale)
+            .env("LANG", "C.UTF-8")
+            .args(&["-o", "caf."])
+            .pipe_in("caf\u{e9}\n")
+            .succeeds()
+            .stdout_only_bytes(&b"caf\xc3\n"[..]);
+    }
+
+    // With no C/POSIX setting the pattern is still matched as UTF-8.
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["-o", "caf."])
+        .pipe_in("caf\u{e9}\n")
+        .succeeds()
+        .stdout_only("caf\u{e9}\n");
+
+    // `-w` looks at the byte after the match: \xc3 is not a word character in C.
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C")
+        .args(&["-c", "-w", "caf"])
+        .pipe_in("caf\u{e9}\n")
+        .succeeds()
+        .stdout_only("1\n");
+}
+
 // A pattern is matched against the operand as written and against paths
 // relative to it; one with a slash must match that whole path.
 #[rstest]
@@ -2819,4 +2869,77 @@ fn files_without_match_with_nothing_selectable() {
         .fails_with_code(2)
         .stdout_is("trees.txt\n")
         .stderr_contains("missing.txt: ");
+}
+
+#[test]
+fn null_data_anchors_are_record_anchors() {
+    // (options, pattern, record, whether the record matches)
+    let cases: &[(&[&str], &str, &str, bool)] = &[
+        (&[], "^two", "one\ntwo\n", false),
+        (&[], "one$", "one\ntwo\n", false),
+        (&["-E"], "one$", "one\ntwo\n", false),
+        (&["-P"], "one$", "one\ntwo\n", false),
+        (&[], "^beta", "alpha\nbeta\n", false),
+        (&["-E"], "alpha$", "alpha\nbeta\n", false),
+        (&[], "beta$", "alpha\nbeta\n", false),
+        (&["-E"], "beta$", "alpha\nbeta\n", false),
+        (&["-P"], "beta$", "alpha\nbeta\n", false),
+        (&[], "^alpha", "alpha\nbeta", true),
+        (&["-E"], "^alpha", "alpha\nbeta", true),
+        (&["-P"], "^alpha", "alpha\nbeta", true),
+        (&[], "beta$", "alpha\nbeta", true),
+        (&["-E"], "beta$", "alpha\nbeta", true),
+        (&["-P"], "beta$", "alpha\nbeta", true),
+        // A newline in the record is ordinary data.
+        (&[], "\n$", "alpha\nbeta\n", true),
+        // Escaped and bracketed dollars stay literal.
+        (&[], r"foo\$bar", "foo$bar", true),
+        (&[], "foo[$]bar", "foo$bar", true),
+        (&[], "[^$]", "x", true),
+        (&[], "[]$]", "$", true),
+        (&["-E"], "[[:alpha:]$]", "$", true),
+        (&["-P"], r"[\]$]", "$", true),
+        (&["-P"], r"[\]$]", "]", true),
+        (&["-P"], "[^$]", "x", true),
+        (&["-P"], "[[:alpha:]$]", "$", true),
+        (&["-F"], "foo$", "foo$", true),
+        // In BRE, `$` is an anchor only at the end or before `\)` or `\|`.
+        (&[], "foo$bar", "foo$bar", true),
+        (&[], r"\(beta$\)", "alpha\nbeta", true),
+        (&[], r"foo$\|bar", "foo", true),
+        // `\Q...\E` is literal text, `$` included.
+        (&["-P"], r"\Qa$\E", "a$", true),
+        (&["-P"], r"\Qa$\E", "a", false),
+        (&["-P"], r"\Qa$b", "a$b", true),
+        (&["-P"], r"\Qa\E$", "a", true),
+        (&["-P"], r"\Qa\E$", "a\n", false),
+        // The pattern is not ASCII-only.
+        (&[], "café$", "café", true),
+        (&["-E"], "café$", "café\n", false),
+        (&["-P"], "café$", "café", true),
+        // `\A`, `\Z` and `\z` are plain letters outside -P, as in GNU grep.
+        (&[], r"a\z", "az", true),
+        (&["-E"], r"a\Z", "aZ", true),
+        (&[], r"\A", "ab", false),
+        (&["-P"], r"a\z", "xa", true),
+    ];
+    for (options, pattern, record, matches) in cases {
+        let (_s, mut c) = ucmd();
+        c.args(&["-z", "-c"])
+            .args(options)
+            .arg(pattern)
+            .pipe_in(format!("{record}\0"));
+        if *matches {
+            c.succeeds().stdout_only("1\n");
+        } else {
+            c.fails_with_code(1).stdout_only("0\n");
+        }
+    }
+
+    // Trailing backslash and unclosed PCRE bracket are errors.
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-c", "foo\\"]).fails_with_code(2);
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-P", "[abc$"]).fails_with_code(2);
 }
