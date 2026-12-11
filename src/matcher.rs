@@ -38,8 +38,13 @@ impl<'a> Matcher<'a> {
         let byte_locale = locale.is_some_and(|value| value == "C" || value == "POSIX");
         let encoding = regex_encoding(byte_locale);
         let mut patterns = Vec::with_capacity(config.patterns.len());
-        for raw in config.patterns {
-            patterns.push(CompiledPattern::compile(raw, config, encoding)?);
+        for pattern in config.patterns {
+            patterns.push(CompiledPattern::compile(
+                pattern.text,
+                pattern.origin,
+                config,
+                encoding,
+            )?);
         }
 
         // If we can reduce the whole pattern set to literal needles, keep a
@@ -47,7 +52,7 @@ impl<'a> Matcher<'a> {
         let needles: Option<Vec<Vec<u8>>> = config
             .patterns
             .iter()
-            .map(|p| plain_literal(p, config.ignore_case, config.regex_mode))
+            .map(|p| plain_literal(p.text, config.ignore_case, config.regex_mode))
             .collect();
         let literal_searchers = needles.filter(|n| !n.is_empty()).map(|n| {
             n.iter()
@@ -319,7 +324,13 @@ struct CompiledPattern {
 }
 
 impl CompiledPattern {
-    fn compile(pattern: &str, config: &Config, encoding: OnigEncoding) -> UResult<Self> {
+    /// `origin` is the `-f` file and line the pattern came from, if any.
+    fn compile(
+        pattern: &str,
+        origin: Option<(&str, usize)>,
+        config: &Config,
+        encoding: OnigEncoding,
+    ) -> UResult<Self> {
         let mut syntax = *match config.regex_mode {
             RegexMode::Fixed => Syntax::asis(),
             RegexMode::Basic => Syntax::grep(),
@@ -404,10 +415,16 @@ impl CompiledPattern {
             }
         }
 
+        // Like GNU grep, a regex syntax error in a pattern read with `-f FILE`
+        // names the file and line (`FILE:LINE: message`). GNU's PCRE backend
+        // reports its errors without this location.
+        let origin = origin.filter(|_| config.regex_mode != RegexMode::Perl);
+
         fn compile_with(
             pattern: &str,
             syntax: &Syntax,
             options: RegexOptions,
+            origin: Option<(&str, usize)>,
             encoding: OnigEncoding,
         ) -> UResult<OnigRegex> {
             OnigRegex::compile(pattern, syntax, options, encoding).map_err(|err| {
@@ -418,15 +435,20 @@ impl CompiledPattern {
                     ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => "Invalid range end".to_string(),
                     _ => format!("invalid pattern \"{pattern}\": {}", err.message),
                 };
+                let message = match origin {
+                    Some((file, line)) => format!("{file}:{line}: {message}"),
+                    None => message,
+                };
                 USimpleError::new(2, message)
             })
         }
 
-        let leftmost = compile_with(pattern, &syntax, options, encoding)?;
+        let leftmost = compile_with(pattern, &syntax, options, origin, encoding)?;
         let longest_anchored = compile_with(
             pattern,
             &syntax,
             options | RegexOptions::REGEX_OPTION_FIND_LONGEST,
+            origin,
             encoding,
         )?;
         Ok(Self {
