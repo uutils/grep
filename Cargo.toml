@@ -32,7 +32,7 @@ memchr = "2.7.2"
 onig = { version = "~6.5.1", default-features = false }
 onig_sys = { version = "69.9.3", default-features = false }
 uucore = "0.13.0"
-walkdir = "2.5"
+walkdir = "3.0"
 
 [[bench]]
 name = "grep_bench"
