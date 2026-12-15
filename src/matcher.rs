@@ -371,6 +371,12 @@ impl CompiledPattern {
         if config.regex_mode == RegexMode::Extended {
             // GNU grep -E reads an unmatched `)` as a literal.
             syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_ALLOW_UNMATCHED_CLOSE_SUBEXP);
+            // GNU grep -E reads `\d`, `\D`, `\A`, `\Z`, `\z` and `\G` as plain letters.
+            syntax.disable_operators(
+                SyntaxOperator::SYNTAX_OPERATOR_ESC_D_DIGIT
+                    | SyntaxOperator::SYNTAX_OPERATOR_ESC_AZ_BUF_ANCHOR
+                    | SyntaxOperator::SYNTAX_OPERATOR_ESC_CAPITAL_G_BEGIN_ANCHOR,
+            );
         }
 
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)

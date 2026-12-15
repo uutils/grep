@@ -86,6 +86,25 @@ fn ere_metacharacters(#[case] args: &[&str], #[case] input: &str, #[case] expect
     c.args(args).pipe_in(input).succeeds().stdout_only(expected);
 }
 
+#[rstest]
+#[case::digit(r"\d", "a1\nd\n", "d\n")]
+#[case::non_digit(r"\D", "a1\nD\nxy\n", "D\n")]
+#[case::buffer_start(r"x\Ay", "xAy\nxy\n", "xAy\n")]
+#[case::buffer_end(r"x\zy", "xzy\nxy\n", "xzy\n")]
+#[case::buffer_end_newline(r"x\Zy", "xZy\nxy\n", "xZy\n")]
+#[case::match_start(r"x\Gy", "xGy\nxy\n", "xGy\n")]
+fn ere_oniguruma_escapes_are_letters(
+    #[case] pattern: &str,
+    #[case] input: &str,
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", pattern])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
 #[test]
 fn ere_invalid_pattern_is_error() {
     let (_s, mut c) = ucmd();
