@@ -85,6 +85,46 @@ fn ere_metacharacters(#[case] args: &[&str], #[case] input: &str, #[case] expect
     c.args(args).pipe_in(input).succeeds().stdout_only(expected);
 }
 
+#[rstest]
+#[case::digit_extended(&["-E"], r"\d", "a1\nd\n", "d\n")]
+#[case::digit_basic(&[], r"\d", "a1\nd\n", "d\n")]
+#[case::non_digit_extended(&["-E"], r"\D", "a1\nD\nxy\n", "D\n")]
+#[case::buffer_start_extended(&["-E"], r"x\Ay", "xAy\nxy\n", "xAy\n")]
+#[case::buffer_end_extended(&["-E"], r"x\zy", "xzy\nxy\n", "xzy\n")]
+#[case::buffer_end_z_extended(&["-E"], r"x\Zy", "xZy\nxy\n", "xZy\n")]
+#[case::match_start_extended(&["-E"], r"x\Gy", "xGy\nxy\n", "xGy\n")]
+fn oniguruma_only_escapes_are_literal_letters(
+    #[case] args: &[&str],
+    #[case] pattern: &str,
+    #[case] input: &str,
+    #[case] expected: &str,
+) {
+    // GNU grep reads these as the plain letters d, D, A, z, Z and G, not as
+    // operators, even though Oniguruma's GNU regex syntax would take them as such.
+    let (_s, mut c) = ucmd();
+    c.args(args)
+        .args(&[pattern])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn null_data_oniguruma_only_escapes_are_literal_letters() {
+    // The `-z` `$` rewrite turns `\z` on internally; a typed `\z` must stay a letter.
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-E", r"x\zy"])
+        .pipe_in(&b"xzy\0xy\0"[..])
+        .succeeds()
+        .stdout_is_bytes(b"xzy\0");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-E", r"\d"])
+        .pipe_in(&b"a1\0d\0"[..])
+        .succeeds()
+        .stdout_is_bytes(b"d\0");
+}
+
 #[test]
 fn ere_invalid_pattern_is_error() {
     let (_s, mut c) = ucmd();
