@@ -9,6 +9,7 @@ static UCMD_INIT: AtomicBool = AtomicBool::new(false);
 
 fn ucmd() -> (TestScenario, UCommand) {
     if !UCMD_INIT.swap(true, Ordering::Relaxed) {
+        // SAFETY: runs once; other test threads may read env concurrently (not strictly sound).
         unsafe { std::env::set_var("UUTESTS_BINARY_PATH", env!("CARGO_BIN_EXE_grep")) };
     }
 

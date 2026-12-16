@@ -102,11 +102,13 @@ impl<'a> Searcher<'a> {
         let mut stdin = {
             use std::os::windows::io::{AsRawHandle, FromRawHandle};
             let handle = io::stdin().as_raw_handle();
+            // SAFETY: the stdin handle lives for the whole run; ManuallyDrop never closes it.
             ManuallyDrop::new(unsafe { File::from_raw_handle(handle) })
         };
         #[cfg(not(windows))]
         let mut stdin = {
             use std::os::fd::FromRawFd;
+            // SAFETY: std keeps fd 0 open (reopens /dev/null); ManuallyDrop never closes it.
             ManuallyDrop::new(unsafe { File::from_raw_fd(0) })
         };
 

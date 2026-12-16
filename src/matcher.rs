@@ -650,6 +650,7 @@ fn onig_match_result(result: i32) -> Result<Option<usize>, MatchError> {
 
 fn onig_error_message(code: i32, info: *const onig_sys::OnigErrorInfo) -> String {
     let mut buff = [0; onig_sys::ONIG_MAX_ERROR_MESSAGE_LEN as usize];
+    // SAFETY: `buff` has Oniguruma's max message size; `info` is only read when set.
     let len = unsafe { onig_sys::onig_error_code_to_str(buff.as_mut_ptr(), code, info) };
     String::from_utf8_lossy(&buff[..len as usize]).into_owned()
 }
