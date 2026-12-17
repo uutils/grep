@@ -99,18 +99,29 @@ impl<'a> Matcher<'a> {
         io::Error::other(match_error_message(err, self.config.regex_mode))
     }
 
-    /// Decide whether `line` matches and return the positions to highlight.
-    pub fn match_line(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
-        let mut any_seen = false;
-        let mut any_selected = false;
-        let mut positions = Vec::new();
-        let whole_line = [(0, line.len())];
+    /// Decide whether `line` matches and return the matches to highlight.
+    pub fn match_line<'s>(&'s self, line: &'s [u8]) -> io::Result<Option<LineMatches<'s>>> {
         let split = self.split_at_invalid_utf8(line);
-        let segments = split.as_deref().unwrap_or(&whole_line);
-        let mut iter = MatchIter::new(&self.patterns, line, segments, self.byte_locale)
+        let mut iter = MatchIter::new(&self.patterns, line, split, self.byte_locale)
             .map_err(|e| self.to_io_error(e))?;
+        // Zero-length matches can select a line even though there is no span to output.
+        let first = self.next_selected(&mut iter, line)?;
+        if first.is_some() == self.config.invert_match {
+            return Ok(None);
+        }
+        Ok(Some(LineMatches {
+            first,
+            rest: first.map(|_| (self, iter, line)),
+        }))
+    }
+
+    /// The next match that `-x` and `-w` let through.
+    fn next_selected(
+        &self,
+        iter: &mut MatchIter<'_>,
+        line: &[u8],
+    ) -> io::Result<Option<(usize, usize)>> {
         while let Some((start, end)) = iter.next_match().map_err(|e| self.to_io_error(e))? {
-            any_seen = true;
             // Drop matches that don't span the whole line if `-x` was requested.
             if self.config.line_regexp && !(start == 0 && end == line.len()) {
                 continue;
@@ -119,30 +130,13 @@ impl<'a> Matcher<'a> {
             if self.config.word_regexp && !self.is_word_match(line, start, end) {
                 continue;
             }
-            any_selected = true;
-            // Drop zero-length matches from the output.
-            if start != end {
-                positions.push((start, end));
-            }
+            return Ok(Some((start, end)));
         }
-
-        let raw_matched = if self.config.line_regexp || self.config.word_regexp {
-            // -w / -x are authoritative once matches are filtered. Zero-length
-            // matches can select a line even though there is no span to output.
-            any_selected
-        } else {
-            any_seen
-        };
-
-        if raw_matched != self.config.invert_match {
-            Ok(Some(positions))
-        } else {
-            Ok(None)
-        }
+        Ok(None)
     }
 
     /// Cheap match check that doesn't enumerate positions.
-    pub fn is_match(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
+    pub fn is_match<'s>(&'s self, line: &'s [u8]) -> io::Result<Option<LineMatches<'s>>> {
         // `-w` / `-x` need positions to filter, so we fall back to `match_line`.
         if self.config.line_regexp || self.config.word_regexp {
             self.match_line(line)
@@ -154,10 +148,10 @@ impl<'a> Matcher<'a> {
                 if p.is_match(line, segments)
                     .map_err(|e| self.to_io_error(e))?
                 {
-                    return Ok((!self.config.invert_match).then(Vec::new));
+                    return Ok((!self.config.invert_match).then(LineMatches::default));
                 }
             }
-            Ok(self.config.invert_match.then(Vec::new))
+            Ok(self.config.invert_match.then(LineMatches::default))
         }
     }
 
@@ -248,9 +242,28 @@ fn regex_encoding(byte_locale: bool) -> OnigEncoding {
     }
 }
 
+/// The matches of a selected line, found as they are asked for.
+#[derive(Default)]
+pub struct LineMatches<'a> {
+    first: Option<(usize, usize)>,
+    rest: Option<(&'a Matcher<'a>, MatchIter<'a>, &'a [u8])>,
+}
+
+impl LineMatches<'_> {
+    pub fn next_match(&mut self) -> io::Result<Option<(usize, usize)>> {
+        match (self.first.take(), &mut self.rest) {
+            (None, Some((matcher, iter, line))) => matcher.next_selected(iter, line),
+            (first, _) => Ok(first),
+        }
+    }
+}
+
 /// Streaming k-way merge over compiled patterns
 struct MatchIter<'a> {
     cursors: Vec<Cursor<'a>>,
+    whole_line: [Segment; 1],
+    /// The segments of a line that holds invalid bytes.
+    split: Option<Vec<Segment>>,
     /// End of the last emitted match.
     last_end: usize,
 }
@@ -259,34 +272,39 @@ impl<'a> MatchIter<'a> {
     fn new(
         patterns: &'a [CompiledPattern],
         line: &'a [u8],
-        segments: &'a [Segment],
+        split: Option<Vec<Segment>>,
         byte_locale: bool,
     ) -> Result<Self, MatchError> {
+        let whole_line = [(0, line.len())];
+        let segments = split.as_deref().unwrap_or(&whole_line);
         let mut cursors = Vec::with_capacity(patterns.len());
         for pattern in patterns {
             let mut c = Cursor {
                 pattern,
                 line,
-                segments,
+                segment: 0,
                 byte_locale,
                 offset: 0,
                 pending: None,
             };
-            c.refill()?;
+            c.refill(segments)?;
             cursors.push(c);
         }
         Ok(Self {
             cursors,
+            whole_line,
+            split,
             last_end: 0,
         })
     }
 
     fn next_match(&mut self) -> Result<Option<(usize, usize)>, MatchError> {
+        let segments = self.split.as_deref().unwrap_or(&self.whole_line);
         // Discard stale pendings that fall before the last emit.
         for cursor in &mut self.cursors {
             if matches!(cursor.pending, Some((s, _)) if s < self.last_end) {
                 cursor.offset = self.last_end;
-                cursor.refill()?;
+                cursor.refill(segments)?;
             }
         }
 
@@ -306,7 +324,7 @@ impl<'a> MatchIter<'a> {
         };
 
         let (start, end) = self.cursors[best_idx].pending.unwrap();
-        self.cursors[best_idx].refill()?;
+        self.cursors[best_idx].refill(segments)?;
         self.last_end = end;
         Ok(Some((start, end)))
     }
@@ -315,8 +333,8 @@ impl<'a> MatchIter<'a> {
 struct Cursor<'a> {
     pattern: &'a CompiledPattern,
     line: &'a [u8],
-    /// Segments that can still hold a match, the current one first.
-    segments: &'a [Segment],
+    /// Index of the first segment that can still hold a match.
+    segment: usize,
     byte_locale: bool,
     /// Where the next `search_leftmost` call should start.
     offset: usize,
@@ -326,9 +344,9 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    fn refill(&mut self) -> Result<(), MatchError> {
+    fn refill(&mut self, segments: &[Segment]) -> Result<(), MatchError> {
         self.pending = None;
-        while let Some((&segment, later_segments)) = self.segments.split_first() {
+        while let Some(&segment) = segments.get(self.segment) {
             let offset = self.offset.max(segment.0);
             if offset <= segment.1
                 && let Some((start, leftmost_end)) =
@@ -351,7 +369,7 @@ impl Cursor<'_> {
                 self.pending = Some((start, end));
                 return Ok(());
             }
-            self.segments = later_segments;
+            self.segment += 1;
         }
         Ok(())
     }
