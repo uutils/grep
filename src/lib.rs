@@ -151,8 +151,11 @@ pub struct Config<'a> {
 }
 
 /// GNU grep's diagnostic for an option it does not know: the long form is
-/// `unrecognized option '--frobnicate'`, a short one names the first flag of
-/// the cluster, `invalid option -- 'j'`, then the usage and help lines.
+/// `grep: unrecognized option '--frobnicate'`, a short one names the first flag
+/// of the cluster, `grep: invalid option -- 'j'`, then the usage and help
+/// lines. The "grep: " prefix is written here — not taken from argv[0] —
+/// because on Windows the invoked binary is `grep.exe` and GNU grep never
+/// varies its own name in diagnostics.
 fn unknown_option_diagnostic(arg: &str) -> String {
     let option = if let Some(long) = arg.strip_prefix("--") {
         format!("unrecognized option '--{long}'")
@@ -164,7 +167,7 @@ fn unknown_option_diagnostic(arg: &str) -> String {
         )
     };
     format!(
-        "{option}\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information."
+        "grep: {option}\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n"
     )
 }
 
@@ -215,7 +218,13 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                     } else {
                         arg.clone()
                     };
-                    return Err(USimpleError::new(2, unknown_option_diagnostic(&full)));
+                    // The diagnostic is written by hand with grep's own
+                    // "grep: " prefix, the way the rest of grep's messages
+                    // are, so it stays "grep:" on Windows too, where
+                    // argv[0]-derived util_name() would say "grep.exe:".
+                    // ExitCode(2) prints nothing more and sets the status.
+                    eprint!("{}", unknown_option_diagnostic(&full));
+                    return Err(ExitCode::new(2));
                 }
                 _ => uucore::clap_localization::handle_clap_result_with_exit_code(
                     uu_app(),
