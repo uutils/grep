@@ -1488,6 +1488,7 @@ dependencies = [
  "memchr",
  "onig",
  "onig_sys",
+ "rlimit",
  "rstest",
  "uucore",
  "uutests",

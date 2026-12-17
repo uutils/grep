@@ -51,7 +51,7 @@ impl<'a> OutputWriter<'a> {
     }
 
     /// Write a matching or context line.
-    pub fn write_line(&mut self, view: &LineView<'_>, filename: &Path) -> io::Result<()> {
+    pub fn write_line(&mut self, view: &mut LineView<'_>, filename: &Path) -> io::Result<()> {
         if self.config.only_matching && view.is_match {
             self.write_only_matching(view, filename)
         } else {
@@ -60,8 +60,8 @@ impl<'a> OutputWriter<'a> {
     }
 
     /// Write only the matching portions of a line (`-o` mode).
-    fn write_only_matching(&mut self, view: &LineView<'_>, filename: &Path) -> io::Result<()> {
-        for &(start, end) in view.match_positions {
+    fn write_only_matching(&mut self, view: &mut LineView<'_>, filename: &Path) -> io::Result<()> {
+        while let Some((start, end)) = view.match_positions.next_match()? {
             if start == end {
                 continue; // Skip zero-length matches
             }
@@ -85,7 +85,11 @@ impl<'a> OutputWriter<'a> {
     }
 
     /// Otherwise, write the whole line, with optional color highlighting of matches.
-    fn write_line_with_matches(&mut self, view: &LineView<'_>, filename: &Path) -> io::Result<()> {
+    fn write_line_with_matches(
+        &mut self,
+        view: &mut LineView<'_>,
+        filename: &Path,
+    ) -> io::Result<()> {
         self.write_prefix(
             filename,
             view.line_number,
@@ -96,8 +100,8 @@ impl<'a> OutputWriter<'a> {
 
         let mut last_end = 0;
 
-        if self.config.use_color && view.is_match && !view.match_positions.is_empty() {
-            for &(start, end) in view.match_positions {
+        if self.config.use_color && view.is_match {
+            while let Some((start, end)) = view.match_positions.next_match()? {
                 if start > last_end {
                     self.out.write_all(&view.line[last_end..start])?;
                 }
