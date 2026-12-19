@@ -3,6 +3,8 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
+use crate::matcher::LineMatches;
+
 pub struct LineView<'a> {
     /// Line content (without the terminator).
     pub line: &'a [u8],
@@ -14,7 +16,7 @@ pub struct LineView<'a> {
     pub is_match: bool,
     /// Match positions within the line (start, end).
     /// Empty for context lines or for matching lines we don't need to highlight.
-    pub match_positions: &'a [(usize, usize)],
+    pub match_positions: LineMatches<'a>,
 }
 
 #[derive(Clone)]
@@ -31,7 +33,7 @@ impl BufferedLine {
             line_number: self.line_number,
             byte_offset: self.byte_offset,
             is_match: false,
-            match_positions: &[],
+            match_positions: LineMatches::default(),
         }
     }
 }
