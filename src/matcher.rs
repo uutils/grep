@@ -368,6 +368,17 @@ impl CompiledPattern {
             // GNU grep supports \` and \' as buffer anchors in BRE and ERE.
             syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_GNU_BUF_ANCHOR);
         }
+        if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
+            // Oniguruma's GNU regex syntax also reads `\d`, `\D`, `\A`, `\Z`, `\z`
+            // and `\G` as operators. GNU grep reads them as plain letters, so turn
+            // them off. The `-z` rewrite in `normalize_null_data_dollar` turns `\z`
+            // back on, but only for the `$` anchors it writes itself.
+            syntax.disable_operators(
+                SyntaxOperator::SYNTAX_OPERATOR_ESC_D_DIGIT
+                    | SyntaxOperator::SYNTAX_OPERATOR_ESC_AZ_BUF_ANCHOR
+                    | SyntaxOperator::SYNTAX_OPERATOR_ESC_CAPITAL_G_BEGIN_ANCHOR,
+            );
+        }
         if config.regex_mode == RegexMode::Extended {
             // GNU grep -E reads an unmatched `)` as a literal.
             syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_ALLOW_UNMATCHED_CLOSE_SUBEXP);
