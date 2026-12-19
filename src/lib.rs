@@ -107,6 +107,16 @@ pub struct GlobSet {
 }
 
 #[doc(hidden)]
+/// A pattern to match, together with where it came from.
+#[derive(Clone, Copy, Debug)]
+pub struct Pattern<'a> {
+    pub text: &'a str,
+    /// The `-f` file (`-` for standard input) and 1-based line the pattern was
+    /// read from, or `None` for `-e` and positional patterns. GNU grep names
+    /// this location when such a pattern fails to compile.
+    pub origin: Option<(&'a str, usize)>,
+}
+
 pub struct Config<'a> {
     // Searcher
     pub directory_mode: DirectoryMode,
@@ -124,7 +134,7 @@ pub struct Config<'a> {
     pub has_context: bool,
 
     // Matcher
-    pub patterns: &'a [&'a str],
+    pub patterns: &'a [Pattern<'a>],
     pub regex_mode: RegexMode,
     pub ignore_case: bool,
     pub invert_match: bool,
@@ -274,18 +284,24 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     {
         for expr in regexp {
             for line in expr.split('\n') {
-                patterns.push(line);
+                patterns.push(Pattern {
+                    text: line,
+                    origin: None,
+                });
             }
         }
 
         for path in file_pattern {
-            pattern_strings.push(read_pattern_file(path)?);
+            pattern_strings.push((path.to_string_lossy(), read_pattern_file(path)?));
         }
-        for contents in &pattern_strings {
+        for (path, contents) in &pattern_strings {
             if !contents.is_empty() {
                 let body = contents.strip_suffix('\n').unwrap_or(contents);
-                for line in body.split('\n') {
-                    patterns.push(line);
+                for (index, line) in body.split('\n').enumerate() {
+                    patterns.push(Pattern {
+                        text: line,
+                        origin: Some((path.as_ref(), index + 1)),
+                    });
                 }
             }
         }
@@ -295,7 +311,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                 .to_str()
                 .ok_or_else(|| USimpleError::new(2, "pattern must be valid UTF-8".to_string()))?;
             for line in pat.split('\n') {
-                patterns.push(line);
+                patterns.push(Pattern {
+                    text: line,
+                    origin: None,
+                });
             }
         }
     }
@@ -310,7 +329,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // so `-P -e foo -e foo` is still a single pattern.
     {
         let mut seen = HashSet::new();
-        patterns.retain(|pattern| seen.insert(*pattern));
+        patterns.retain(|pattern| seen.insert(pattern.text));
     }
 
     // GNU grep's PCRE backend (-P) supports only a single pattern.
@@ -496,7 +515,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // goes on searching.
     let nothing_selectable = config.max_count == Some(0)
         || (patterns.is_empty() && !invert_match)
-        || (invert_match && patterns.iter().any(|pattern| pattern.is_empty()));
+        || (invert_match && patterns.iter().any(|pattern| pattern.text.is_empty()));
     if nothing_selectable && !files_without_match {
         return Err(ExitCode::new(1));
     }
