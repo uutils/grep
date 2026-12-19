@@ -2299,6 +2299,29 @@ fn null_data_negated_bracket_matches_newline(#[values("-G", "-E")] mode: &str) {
         .stdout_only("1\n");
 }
 
+#[rstest]
+fn backslash_in_bracket_is_literal(#[values("-G", "-E")] mode: &str) {
+    // In a POSIX bracket expression a backslash is an ordinary character, so
+    // the class closes at the first "]".
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"a[\]$"])
+        .pipe_in("a\\\n")
+        .succeeds()
+        .stdout_only("a\\\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"a[^\]b"])
+        .pipe_in("axb\na\\b\n")
+        .succeeds()
+        .stdout_only("axb\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"[\.]x"])
+        .pipe_in("\\x\n.x\nax\n")
+        .succeeds()
+        .stdout_only("\\x\n.x\n");
+}
+
 #[test]
 fn exit_codes_basic_triad() {
     // 0: any match.
