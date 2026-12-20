@@ -2321,6 +2321,31 @@ fn backslash_in_bracket_is_literal(#[values("-G", "-E")] mode: &str) {
         .stdout_only("\\x\n.x\n");
 }
 
+#[rstest]
+fn backslash_in_bracket_is_literal_null_data(#[values("-G", "-E")] mode: &str) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", mode, r"a[\]$"])
+        .pipe_in(&b"a\\\0b\0"[..])
+        .succeeds()
+        .stdout_is_bytes(b"a\\\0");
+}
+
+#[rstest]
+fn backslash_w_in_bracket_is_literal(#[values("-G", "-E")] mode: &str) {
+    // "[\w]" is the set {'\', 'w'}, not the word class.
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"[\w]"])
+        .pipe_in("\\\nw\n]\nx\n")
+        .succeeds()
+        .stdout_only("\\\nw\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"^[^\w]$"])
+        .pipe_in("\\\nw\n]\nx\n")
+        .succeeds()
+        .stdout_only("]\nx\n");
+}
+
 #[test]
 fn exit_codes_basic_triad() {
     // 0: any match.
