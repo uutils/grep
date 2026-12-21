@@ -2611,7 +2611,7 @@ fn exclude_dir_does_not_apply_to_implicit_cwd() {
     c.current_dir(scene.fixtures.plus("flat"))
         .args(&["-r", "--exclude-dir=.", "grep"])
         .succeeds()
-        .stdout_contains(&format!(
+        .stdout_contains(format!(
             ".hidden{}h.txt:grep me\n",
             std::path::MAIN_SEPARATOR
         ))
