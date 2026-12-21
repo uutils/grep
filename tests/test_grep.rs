@@ -2329,6 +2329,54 @@ fn null_data_negated_bracket_matches_newline(#[values("-G", "-E")] mode: &str) {
         .stdout_only("1\n");
 }
 
+#[rstest]
+fn backslash_in_bracket_is_literal(#[values("-G", "-E")] mode: &str) {
+    // In a POSIX bracket expression a backslash is an ordinary character, so
+    // the class closes at the first "]".
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"a[\]$"])
+        .pipe_in("a\\\n")
+        .succeeds()
+        .stdout_only("a\\\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"a[^\]b"])
+        .pipe_in("axb\na\\b\n")
+        .succeeds()
+        .stdout_only("axb\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"[\.]x"])
+        .pipe_in("\\x\n.x\nax\n")
+        .succeeds()
+        .stdout_only("\\x\n.x\n");
+}
+
+#[rstest]
+fn backslash_in_bracket_is_literal_null_data(#[values("-G", "-E")] mode: &str) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", mode, r"a[\]$"])
+        .pipe_in(&b"a\\\0b\0"[..])
+        .succeeds()
+        .stdout_is_bytes(b"a\\\0");
+}
+
+#[rstest]
+fn backslash_w_in_bracket_is_literal(#[values("-G", "-E")] mode: &str) {
+    // "[\w]" is the set {'\', 'w'}, not the word class.
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"[\w]"])
+        .pipe_in("\\\nw\n]\nx\n")
+        .succeeds()
+        .stdout_only("\\\nw\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, r"^[^\w]$"])
+        .pipe_in("\\\nw\n]\nx\n")
+        .succeeds()
+        .stdout_only("]\nx\n");
+}
+
 #[test]
 fn exit_codes_basic_triad() {
     // 0: any match.
