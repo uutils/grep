@@ -2611,7 +2611,10 @@ fn exclude_dir_does_not_apply_to_implicit_cwd() {
     c.current_dir(scene.fixtures.plus("flat"))
         .args(&["-r", "--exclude-dir=.", "grep"])
         .succeeds()
-        .stdout_contains(".hidden/h.txt:grep me\n")
+        .stdout_contains(&format!(
+            ".hidden{}h.txt:grep me\n",
+            std::path::MAIN_SEPARATOR
+        ))
         .stdout_contains("only.txt:grep me\n");
 
     let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
