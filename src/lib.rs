@@ -385,7 +385,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         for (i, path) in indices.zip(paths) {
             let contents = read_pattern_file(path)?;
             for line in contents.lines() {
-                let trimmed = line.trim();
+                let trimmed = line.trim_end();
                 if !trimmed.is_empty() {
                     globs.push((i, false, trimmed.to_string()));
                 }
