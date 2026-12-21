@@ -1991,6 +1991,20 @@ fn recursive_exclude_from_keeps_leading_whitespace() {
 }
 
 #[test]
+fn recursive_exclude_from_trims_trailing_whitespace() {
+    let (scene, mut c) = ucmd();
+    scene.fixtures.mkdir_all("tree");
+    scene.fixtures.write("tree/a.txt", "grep me\n");
+    scene.fixtures.write("tree/b.log", "grep me\n");
+    scene.fixtures.write("excludes", "a.txt  \n");
+
+    c.args(&["-r", "-l", "--exclude-from=excludes", "grep", "tree"])
+        .succeeds()
+        .stdout_contains("b.log")
+        .stdout_does_not_contain("a.txt");
+}
+
+#[test]
 fn exclude_from_dash_reads_standard_input() {
     // GNU grep reads the exclude list from standard input when the operand is
     // `-`; uu_grep used to look for a file literally named `-`.
