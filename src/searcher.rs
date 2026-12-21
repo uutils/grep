@@ -387,7 +387,7 @@ impl<'a> Searcher<'a> {
                 matched = true;
                 // Each line counts once: resume past this line's terminator.
                 p = line_end + 1;
-                self.session_last_match_end = chunk_off + p as u64;
+                self.session_last_match_end = chunk_off + p.min(chunk.len()) as u64;
                 // Stop as soon as the limit is reached: reading on would block
                 // on input that stays open, such as a pipe from `tail -f`.
                 if stop_at_first || max.is_some_and(|mx| count >= mx) {
@@ -506,7 +506,7 @@ impl<'a> Searcher<'a> {
                 count += 1;
                 matched = true;
                 p = line_end + 1;
-                self.session_last_match_end = chunk_off + p as u64;
+                self.session_last_match_end = chunk_off + p.min(chunk.len()) as u64;
                 if max.is_some_and(|mx| count >= mx) {
                     reached_max = true;
                     break;
@@ -556,7 +556,7 @@ impl<'a> Searcher<'a> {
         let mut read_error = None;
 
         loop {
-            let (line, line_start) = match lb.read_line(reader) {
+            let (line, line_start, terminated) = match lb.read_line(reader) {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(err) => {
@@ -565,9 +565,9 @@ impl<'a> Searcher<'a> {
                 }
             };
             line_number += 1;
-            // Offset of the next line. A final line without a terminator makes
-            // this one byte past the input, which reads the same as its end.
-            let after_line = line_start + line.len() as u64 + 1;
+            // Offset of the next line, which is the end of this one when a final
+            // line has no terminator.
+            let after_line = line_start + line.len() as u64 + u64::from(terminated);
 
             // Handle `-U, --binary` On Windows.
             #[cfg(windows)]

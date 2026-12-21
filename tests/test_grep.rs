@@ -206,6 +206,41 @@ fn max_count_rewinds_seekable_stdin() {
     assert_eq!(rest, "b\nq\nc\n");
 }
 
+#[test]
+fn max_count_rewinds_seekable_stdin_without_trailing_newline() {
+    // A matching final line with no terminator ends at EOF, so the shared
+    // offset must stay there instead of moving one byte past it. `-o` uses the
+    // line-at-a-time path; plain `-m1` uses the literal fast path.
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+
+    for args in [&["-m1", "q"][..], &["-m1", "-o", "q"][..]] {
+        let (scenario, _) = ucmd();
+        scenario.fixtures.write("unterminated", "a\nq");
+        let path = scenario.fixtures.plus("unterminated");
+        let mut input = File::open(&path).unwrap();
+
+        let status = Command::new(env!("CARGO_BIN_EXE_grep"))
+            .args(args)
+            .stdin(Stdio::from(input.try_clone().unwrap()))
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"XYZ")
+            .unwrap();
+        let mut rest = String::new();
+        input.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "XYZ", "args: {args:?}");
+    }
+}
+
 // Once -m is satisfied grep must exit without waiting for more input, even
 // though standard input is still open (as with `tail -f log | grep -m1 x`).
 #[cfg(unix)]

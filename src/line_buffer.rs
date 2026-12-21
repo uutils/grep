@@ -52,9 +52,10 @@ impl LineBuffer {
 
     /// Read the next line from the given reader.
     /// Returns `Ok(None)` if the end of the reader is reached.
-    /// Otherwise, returns `Ok(Some((line, line_start)))`, where `line` is the line read (without the
-    /// `line_terminator`), and `line_start` is the absolute byte offset of the start of the line.
-    pub fn read_line(&mut self, file: &mut File) -> io::Result<Option<(&[u8], u64)>> {
+    /// Otherwise, returns `Ok(Some((line, line_start, terminated)))`, where `line` is the line read
+    /// (without the `line_terminator`), `line_start` is the absolute byte offset of the start of the
+    /// line, and `terminated` is false for a final line that ends at EOF without a terminator.
+    pub fn read_line(&mut self, file: &mut File) -> io::Result<Option<(&[u8], u64, bool)>> {
         if self.eof {
             return Ok(None);
         }
@@ -69,7 +70,7 @@ impl LineBuffer {
                 self.beg = end + 1;
                 self.scan = self.beg;
                 self.next_line_start += (self.beg - beg) as u64;
-                return Ok(Some((line, line_start)));
+                return Ok(Some((line, line_start, true)));
             }
 
             // `buffer[pos..end]` has no terminator. Remember that for the next scan.
@@ -105,7 +106,7 @@ impl LineBuffer {
                     let line = &self.buffer[self.beg..self.end];
                     let line_start = self.next_line_start;
                     self.eof = true; // shortcut the next call to read_line()
-                    Ok(Some((line, line_start)))
+                    Ok(Some((line, line_start, false)))
                 };
             }
             self.end += n;
