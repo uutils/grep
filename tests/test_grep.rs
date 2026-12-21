@@ -1975,6 +1975,22 @@ fn recursive_exclude_from_file() {
 }
 
 #[test]
+fn recursive_exclude_from_keeps_leading_whitespace() {
+    // Only trailing whitespace is trimmed from the exclude list, so a leading
+    // space is part of the file name and does not exclude the plain name.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.mkdir_all("tree");
+    scene.fixtures.write("tree/a.txt", "grep me\n");
+    scene.fixtures.write("tree/ a.txt", "grep me\n");
+    scene.fixtures.write("excludes", " a.txt\n");
+
+    c.args(&["-r", "-l", "--exclude-from=excludes", "grep", "tree"])
+        .succeeds()
+        .stdout_contains("a.txt")
+        .stdout_does_not_contain(" a.txt");
+}
+
+#[test]
 fn exclude_from_dash_reads_standard_input() {
     // GNU grep reads the exclude list from standard input when the operand is
     // `-`; uu_grep used to look for a file literally named `-`.
