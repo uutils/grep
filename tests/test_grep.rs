@@ -180,65 +180,53 @@ fn character_class_lookalike_is_valid(#[case] args: &[&str]) {
     c.args(args).pipe_in("w[:digit:]7d\n").succeeds();
 }
 
-#[test]
-fn max_count_rewinds_seekable_stdin() {
-    // -m stops mid-input after reading ahead. When standard input can seek,
-    // the unread remainder must be left in place for the next reader.
-    use std::fs::File;
-    use std::io::Read as _;
+// -m stops mid-input after reading ahead. When standard input can seek, the
+// unread remainder must be left in place for the next reader: the rest of a
+// terminated input, or bytes appended after an unterminated final line, which
+// must leave the offset at EOF. Plain `-m1` uses the literal print path, `-o`
+// the line-at-a-time path, and `-c` the locate-only fast path.
+#[rstest]
+#[case("a\nq\nb\nq\nc\n", &["-m1", "q"], "b\nq\nc\n")]
+#[case("a\nq\nb\nq\nc\n", &["-m1", "-o", "q"], "b\nq\nc\n")]
+#[case("a\nq\nb\nq\nc\n", &["-c", "-m1", "q"], "b\nq\nc\n")]
+#[case("a\nq", &["-m1", "q"], "XYZ")]
+#[case("a\nq", &["-m1", "-o", "q"], "XYZ")]
+#[case("a\nq", &["-c", "-m1", "q"], "XYZ")]
+fn max_count_rewinds_seekable_stdin(
+    #[case] input: &str,
+    #[case] args: &[&str],
+    #[case] rest: &str,
+) {
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read as _, Write as _};
     use std::process::{Command, Stdio};
 
     let (scenario, _) = ucmd();
-    scenario.fixtures.write("lines", "a\nq\nb\nq\nc\n");
-    let mut input = File::open(scenario.fixtures.plus("lines")).unwrap();
+    scenario.fixtures.write("lines", input);
+    let path = scenario.fixtures.plus("lines");
+    let mut stdin = File::open(&path).unwrap();
 
     // A dup of the descriptor shares its file offset with the child.
     let status = Command::new(env!("CARGO_BIN_EXE_grep"))
-        .args(["-m1", "q"])
-        .stdin(Stdio::from(input.try_clone().unwrap()))
+        .args(args)
+        .stdin(Stdio::from(stdin.try_clone().unwrap()))
         .stdout(Stdio::null())
         .status()
         .unwrap();
     assert!(status.success());
 
-    let mut rest = String::new();
-    input.read_to_string(&mut rest).unwrap();
-    assert_eq!(rest, "b\nq\nc\n");
-}
-
-#[test]
-fn max_count_rewinds_seekable_stdin_without_trailing_newline() {
-    // A matching final line with no terminator ends at EOF, so the shared
-    // offset must stay there instead of moving one byte past it. `-o` uses the
-    // line-at-a-time path; plain `-m1` uses the literal fast path.
-    use std::fs::{File, OpenOptions};
-    use std::io::{Read as _, Write as _};
-    use std::process::{Command, Stdio};
-
-    for args in [&["-m1", "q"][..], &["-m1", "-o", "q"][..]] {
-        let (scenario, _) = ucmd();
-        scenario.fixtures.write("unterminated", "a\nq");
-        let path = scenario.fixtures.plus("unterminated");
-        let mut input = File::open(&path).unwrap();
-
-        let status = Command::new(env!("CARGO_BIN_EXE_grep"))
-            .args(args)
-            .stdin(Stdio::from(input.try_clone().unwrap()))
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success());
-
+    // Appending after an unterminated final line exposes an offset past EOF.
+    if !input.ends_with('\n') {
         OpenOptions::new()
             .append(true)
             .open(&path)
             .unwrap()
             .write_all(b"XYZ")
             .unwrap();
-        let mut rest = String::new();
-        input.read_to_string(&mut rest).unwrap();
-        assert_eq!(rest, "XYZ", "args: {args:?}");
     }
+    let mut unread = String::new();
+    stdin.read_to_string(&mut unread).unwrap();
+    assert_eq!(unread, rest, "args: {args:?}");
 }
 
 // Once -m is satisfied grep must exit without waiting for more input, even

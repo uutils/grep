@@ -386,8 +386,8 @@ impl<'a> Searcher<'a> {
                 count += 1;
                 matched = true;
                 // Each line counts once: resume past this line's terminator.
-                p = line_end + 1;
-                self.session_last_match_end = chunk_off + p.min(chunk.len()) as u64;
+                p = resume_after_line(chunk, line_end);
+                self.session_last_match_end = chunk_off + p as u64;
                 // Stop as soon as the limit is reached: reading on would block
                 // on input that stays open, such as a pipe from `tail -f`.
                 if stop_at_first || max.is_some_and(|mx| count >= mx) {
@@ -505,8 +505,8 @@ impl<'a> Searcher<'a> {
                 )?;
                 count += 1;
                 matched = true;
-                p = line_end + 1;
-                self.session_last_match_end = chunk_off + p.min(chunk.len()) as u64;
+                p = resume_after_line(chunk, line_end);
+                self.session_last_match_end = chunk_off + p as u64;
                 if max.is_some_and(|mx| count >= mx) {
                     reached_max = true;
                     break;
@@ -837,6 +837,14 @@ fn leftmost_match(finders: &[Finder<'static>], hay: &[u8]) -> Option<usize> {
 /// Count line terminators in `bytes`.
 fn count_terminators(bytes: &[u8]) -> u64 {
     memchr_iter(b'\n', bytes).count() as u64
+}
+
+/// Index in `buf` at which to resume scanning after the line ending at
+/// `line_end`: one byte past its terminator, or the end of `buf` when the line
+/// has no terminator there (a final line at EOF, or one continuing in the
+/// next chunk). The clamp also keeps a rewind offset from pointing past EOF.
+fn resume_after_line(buf: &[u8], line_end: usize) -> usize {
+    (line_end + 1).min(buf.len())
 }
 
 /// Byte range `[start, end)` of the line containing `pos` in `buf`, excluding
