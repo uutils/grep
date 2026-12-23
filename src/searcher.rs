@@ -840,9 +840,9 @@ fn count_terminators(bytes: &[u8]) -> u64 {
 }
 
 /// Index in `buf` at which to resume scanning after the line ending at
-/// `line_end`: one byte past its terminator, or the end of `buf` when the line
-/// has no terminator there (a final line at EOF, or one continuing in the
-/// next chunk). The clamp also keeps a rewind offset from pointing past EOF.
+/// `line_end`: one byte past its terminator, or the end of `buf` for a final
+/// line that lacks one at EOF. Clamping to `buf.len()` also keeps a rewind
+/// offset from pointing past EOF.
 fn resume_after_line(buf: &[u8], line_end: usize) -> usize {
     (line_end + 1).min(buf.len())
 }
