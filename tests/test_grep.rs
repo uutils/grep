@@ -116,6 +116,38 @@ fn reversed_range_endpoints_match_gnu_message(#[case] args: &[&str]) {
 }
 
 #[test]
+fn pattern_file_error_names_file_and_line() {
+    let prog = std::path::Path::new(env!("CARGO_BIN_EXE_grep"))
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("list", "ok\n\nalso-ok\n[y-b]\n");
+    c.args(&["-f", "list"])
+        .pipe_in("ok\n")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_is(format!("{prog}: list:4: Invalid range end\n"));
+
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("haystack", "ok\n");
+    c.args(&["-f", "-", "haystack"])
+        .pipe_in("ok\n[y-b]\n")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_is(format!("{prog}: -:2: Invalid range end\n"));
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-e", "[y-b]"])
+        .pipe_in("ok\n")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_is(format!("{prog}: Invalid range end\n"));
+}
+
+#[test]
 fn unreadable_pattern_file_is_error() {
     // An unreadable -f / --exclude-from file is a usage error (exit 2), not the
     // exit 1 that means "no match". Only the label is ours: the text after it
