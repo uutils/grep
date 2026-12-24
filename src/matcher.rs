@@ -343,6 +343,24 @@ fn plain_literal(pattern: &str, ignore_case: bool, mode: RegexMode) -> Option<Ve
     plain.then(|| pattern.as_bytes().to_vec())
 }
 
+/// `ONIG_SYN_BRE_ANCHOR_AT_EDGE_OF_SUBEXP` from Oniguruma's header. The onig
+/// crate's `SyntaxBehavior` has no constant for this bit, so
+/// `Syntax::enable_behavior` drops it when it reads the syntax's behavior.
+const ONIG_SYN_BRE_ANCHOR_AT_EDGE_OF_SUBEXP: u32 = 1 << 14;
+
+/// Set behavior bits directly when the onig crate would otherwise discard
+/// bits it does not know about.
+fn update_syntax_behavior(syntax: &mut Syntax, update: impl FnOnce(u32) -> u32) {
+    // `onig::Syntax` is `#[repr(transparent)]` over `OnigSyntaxType`.
+    let raw: *mut onig_sys::OnigSyntaxType = (syntax as *mut Syntax).cast();
+    // SAFETY: `syntax` is a valid local value and `raw` points to its sole
+    // `OnigSyntaxType` payload for the duration of this call.
+    unsafe {
+        let bits = onig_sys::onig_get_syntax_behavior(raw);
+        onig_sys::onig_set_syntax_behavior(raw, update(bits));
+    }
+}
+
 struct CompiledPattern {
     /// Default semantics. It's decently fast and used for searching.
     leftmost: OnigRegex,
@@ -436,6 +454,15 @@ impl CompiledPattern {
             if config.regex_mode != RegexMode::Fixed {
                 syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_AZ_BUF_ANCHOR);
             }
+        }
+
+        if config.regex_mode == RegexMode::Basic {
+            // `Syntax::grep()` enables the BRE anchor rule, but the
+            // `enable_behavior` calls above truncate it away. Restore it so
+            // `^` and `$` are anchors only at the edges of the expression.
+            update_syntax_behavior(&mut syntax, |bits| {
+                bits | ONIG_SYN_BRE_ANCHOR_AT_EDGE_OF_SUBEXP
+            });
         }
 
         fn compile_with(
