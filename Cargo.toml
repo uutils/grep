@@ -32,7 +32,7 @@ memchr = "2.7.2"
 onig = { version = "~6.5.1", default-features = false }
 onig_sys = { version = "69.9.3", default-features = false }
 uucore = "0.13.0"
-walkdir = "2.5"
+walkdir = "3.0"
 
 [[bench]]
 name = "grep_bench"
@@ -50,3 +50,10 @@ codegen-units = 1
 
 [profile.dist]
 inherits = "release"
+
+[lints.clippy]
+# Rules adopted from the Google Rust style guide:
+# https://google.github.io/styleguide/rustguide.html
+undocumented_unsafe_blocks = "warn" # every unsafe block needs a `// SAFETY:` comment
+string_add = "warn"                 # build strings with format!/write!, not `+`
+redundant_clone = "warn"            # borrow instead of cloning

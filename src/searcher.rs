@@ -102,11 +102,13 @@ impl<'a> Searcher<'a> {
         let mut stdin = {
             use std::os::windows::io::{AsRawHandle, FromRawHandle};
             let handle = io::stdin().as_raw_handle();
+            // SAFETY: the stdin handle lives for the whole run; ManuallyDrop never closes it.
             ManuallyDrop::new(unsafe { File::from_raw_handle(handle) })
         };
         #[cfg(not(windows))]
         let mut stdin = {
             use std::os::fd::FromRawFd;
+            // SAFETY: std keeps fd 0 open (reopens /dev/null); ManuallyDrop never closes it.
             ManuallyDrop::new(unsafe { File::from_raw_fd(0) })
         };
 
@@ -317,6 +319,7 @@ impl<'a> Searcher<'a> {
             && !self.config.has_context
             && !self.config.null_data
             && self.config.binary_mode != BinaryMode::WithoutMatch
+            && self.config.max_count != Some(0)
     }
 
     /// Buffer-at-a-time driver for literal patterns. Instead of testing every
@@ -580,7 +583,7 @@ impl<'a> Searcher<'a> {
                 return Ok(false);
             }
 
-            if let Some(positions) = self.session_match_line(line) {
+            if let Some(positions) = self.session_match_line(line)? {
                 // TODO: GNU grep respects LANG. Here, I'm always checking for valid UTF-8.
                 if self.config.binary_mode != BinaryMode::WithoutMatch
                     && !self.session_mark_binary_if(|| std::str::from_utf8(line).is_err())
@@ -635,9 +638,9 @@ impl<'a> Searcher<'a> {
         self.config.binary_mode != BinaryMode::WithoutMatch
     }
 
-    fn session_match_line(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
+    fn session_match_line(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
         if !self.session_can_match() {
-            None
+            Ok(None)
         } else if self.session_needs_match_positions() {
             self.matcher.match_line(line)
         } else {

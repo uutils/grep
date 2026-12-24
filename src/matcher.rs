@@ -7,8 +7,11 @@ use crate::{Config, RegexMode};
 use memchr::memmem;
 use onig::{RegexOptions, Region, SearchOptions, Syntax, SyntaxBehavior, SyntaxOperator};
 use onig_sys::{
-    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncodingUTF8,
+    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, ONIGERR_MATCH_STACK_LIMIT_OVER,
+    ONIGERR_RETRY_LIMIT_IN_MATCH_OVER, OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding,
+    OnigEncodingASCII, OnigEncodingUTF8,
 };
+use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use uucore::error::{UResult, USimpleError};
@@ -16,8 +19,27 @@ use uucore::show_warning;
 
 static ONIG_NEW_MUTEX: Mutex<()> = Mutex::new(());
 
+#[derive(Debug, PartialEq, Eq)]
+enum MatchError {
+    RetryLimit,
+    Other(String),
+}
+
+fn match_error_message(err: MatchError, mode: RegexMode) -> String {
+    let pcre = if mode == RegexMode::Perl {
+        "PCRE's "
+    } else {
+        ""
+    };
+    match err {
+        MatchError::RetryLimit => format!("exceeded {pcre}backtracking limit"),
+        MatchError::Other(message) => message,
+    }
+}
+
 pub struct Matcher<'a> {
     config: &'a Config<'a>,
+    byte_locale: bool,
     patterns: Vec<CompiledPattern>,
     /// One substring searcher per pattern, present only when *every* pattern is
     /// a plain literal that a raw byte search resolves exactly (see
@@ -29,9 +51,15 @@ pub struct Matcher<'a> {
 
 impl<'a> Matcher<'a> {
     pub fn compile(config: &'a Config<'a>) -> UResult<Self> {
+        // C and POSIX use single-byte characters. Keep UTF-8 matching for other locales.
+        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .into_iter()
+            .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
+        let byte_locale = locale.is_some_and(|value| value == "C" || value == "POSIX");
+        let encoding = regex_encoding(byte_locale);
         let mut patterns = Vec::with_capacity(config.patterns.len());
         for raw in config.patterns {
-            patterns.push(CompiledPattern::compile(raw, config)?);
+            patterns.push(CompiledPattern::compile(raw, config, encoding)?);
         }
 
         // If we can reduce the whole pattern set to literal needles, keep a
@@ -49,6 +77,7 @@ impl<'a> Matcher<'a> {
 
         Ok(Self {
             config,
+            byte_locale,
             patterns,
             literal_searchers,
         })
@@ -61,26 +90,33 @@ impl<'a> Matcher<'a> {
         self.literal_searchers.as_deref()
     }
 
+    fn to_io_error(&self, err: MatchError) -> io::Error {
+        io::Error::other(match_error_message(err, self.config.regex_mode))
+    }
+
     /// Decide whether `line` matches and return the positions to highlight.
-    pub fn match_line(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
+    pub fn match_line(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
         let mut any_seen = false;
         let mut any_selected = false;
-        let positions: Vec<_> = MatchIter::new(&self.patterns, line)
-            .filter(|&(start, end)| {
-                any_seen = true;
-                // Drop matches that don't span the whole line if `-x` was requested.
-                if self.config.line_regexp && !(start == 0 && end == line.len()) {
-                    return false;
-                }
-                // Drop matches that aren't word matches if `-w` was requested.
-                if self.config.word_regexp && !Self::is_word_match(line, start, end) {
-                    return false;
-                }
-                any_selected = true;
-                // Drop zero-length matches from the output.
-                start != end
-            })
-            .collect();
+        let mut positions = Vec::new();
+        let mut iter = MatchIter::new(&self.patterns, line, self.byte_locale)
+            .map_err(|e| self.to_io_error(e))?;
+        while let Some((start, end)) = iter.next_match().map_err(|e| self.to_io_error(e))? {
+            any_seen = true;
+            // Drop matches that don't span the whole line if `-x` was requested.
+            if self.config.line_regexp && !(start == 0 && end == line.len()) {
+                continue;
+            }
+            // Drop matches that aren't word matches if `-w` was requested.
+            if self.config.word_regexp && !self.is_word_match(line, start, end) {
+                continue;
+            }
+            any_selected = true;
+            // Drop zero-length matches from the output.
+            if start != end {
+                positions.push((start, end));
+            }
+        }
 
         let raw_matched = if self.config.line_regexp || self.config.word_regexp {
             // -w / -x are authoritative once matches are filtered. Zero-length
@@ -91,32 +127,36 @@ impl<'a> Matcher<'a> {
         };
 
         if raw_matched != self.config.invert_match {
-            Some(positions)
+            Ok(Some(positions))
         } else {
-            None
+            Ok(None)
         }
     }
 
     /// Cheap match check that doesn't enumerate positions.
-    pub fn is_match(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
+    pub fn is_match(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
         // `-w` / `-x` need positions to filter, so we fall back to `match_line`.
-        let matched = if self.config.line_regexp || self.config.word_regexp {
-            self.match_line(line).is_some()
+        if self.config.line_regexp || self.config.word_regexp {
+            self.match_line(line)
         } else {
-            let raw_matched = self.patterns.iter().any(|p| p.is_match(line));
-            raw_matched != self.config.invert_match
-        };
-        matched.then(Vec::new)
+            for p in &self.patterns {
+                if p.is_match(line).map_err(|e| self.to_io_error(e))? {
+                    return Ok((!self.config.invert_match).then(Vec::new));
+                }
+            }
+            Ok(self.config.invert_match.then(Vec::new))
+        }
     }
 
     /// Word-boundary check `-w`.
     /// NOTE that `-w` does not check both sides, unlike `\b` in a regex.
     /// Start/End-of-line count as non-words.
-    fn is_word_match(line: &[u8], start: usize, end: usize) -> bool {
-        // SAFETY: This code uses OnigEncodingType such that it can support other types of encodings in the future.
+    fn is_word_match(&self, line: &[u8], start: usize, end: usize) -> bool {
+        // SAFETY: Both built-in encodings supply these callbacks.
         unsafe {
-            let mbc_to_code = OnigEncodingUTF8.mbc_to_code.unwrap_unchecked();
-            let is_code_ctype = OnigEncodingUTF8.is_code_ctype.unwrap_unchecked();
+            let encoding = &*regex_encoding(self.byte_locale);
+            let mbc_to_code = encoding.mbc_to_code.unwrap_unchecked();
+            let is_code_ctype = encoding.is_code_ctype.unwrap_unchecked();
             let line_end = line.as_ptr().add(line.len());
 
             if end < line.len() {
@@ -127,7 +167,7 @@ impl<'a> Matcher<'a> {
             }
 
             if start > 0 {
-                let left_adjust = OnigEncodingUTF8.left_adjust_char_head.unwrap_unchecked();
+                let left_adjust = encoding.left_adjust_char_head.unwrap_unchecked();
                 let head = left_adjust(line.as_ptr(), line.as_ptr().add(start - 1));
                 let cp = mbc_to_code(head, line_end);
                 if is_code_ctype(cp, OnigEncCtype_ONIGENC_CTYPE_WORD) != 0 {
@@ -140,6 +180,14 @@ impl<'a> Matcher<'a> {
     }
 }
 
+fn regex_encoding(byte_locale: bool) -> OnigEncoding {
+    if byte_locale {
+        &raw mut OnigEncodingASCII
+    } else {
+        &raw mut OnigEncodingUTF8
+    }
+}
+
 /// Streaming k-way merge over compiled patterns
 struct MatchIter<'a> {
     cursors: Vec<Cursor<'a>>,
@@ -148,35 +196,35 @@ struct MatchIter<'a> {
 }
 
 impl<'a> MatchIter<'a> {
-    fn new(patterns: &'a [CompiledPattern], line: &'a [u8]) -> Self {
-        Self {
-            cursors: patterns
-                .iter()
-                .map(|pattern| {
-                    let mut c = Cursor {
-                        pattern,
-                        line,
-                        offset: 0,
-                        pending: None,
-                    };
-                    c.refill();
-                    c
-                })
-                .collect(),
-            last_end: 0,
+    fn new(
+        patterns: &'a [CompiledPattern],
+        line: &'a [u8],
+        byte_locale: bool,
+    ) -> Result<Self, MatchError> {
+        let mut cursors = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            let mut c = Cursor {
+                pattern,
+                line,
+                byte_locale,
+                offset: 0,
+                pending: None,
+            };
+            c.refill()?;
+            cursors.push(c);
         }
+        Ok(Self {
+            cursors,
+            last_end: 0,
+        })
     }
-}
 
-impl<'a> Iterator for MatchIter<'a> {
-    type Item = (usize, usize);
-
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next_match(&mut self) -> Result<Option<(usize, usize)>, MatchError> {
         // Discard stale pendings that fall before the last emit.
         for cursor in &mut self.cursors {
             if matches!(cursor.pending, Some((s, _)) if s < self.last_end) {
                 cursor.offset = self.last_end;
-                cursor.refill();
+                cursor.refill()?;
             }
         }
 
@@ -189,18 +237,23 @@ impl<'a> Iterator for MatchIter<'a> {
             .enumerate()
             .filter_map(|(i, c)| c.pending.map(|p| (i, p)))
             .min_by_key(|&(_, (s, e))| (s, std::cmp::Reverse(e)))
-            .map(|(i, _)| i)?;
+            .map(|(i, _)| i);
+
+        let Some(best_idx) = best_idx else {
+            return Ok(None);
+        };
 
         let (start, end) = self.cursors[best_idx].pending.unwrap();
-        self.cursors[best_idx].refill();
+        self.cursors[best_idx].refill()?;
         self.last_end = end;
-        Some((start, end))
+        Ok(Some((start, end)))
     }
 }
 
 struct Cursor<'a> {
     pattern: &'a CompiledPattern,
     line: &'a [u8],
+    byte_locale: bool,
     /// Where the next `search_leftmost` call should start.
     offset: usize,
     /// Pre-fetched next match for this pattern.
@@ -209,29 +262,32 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    fn refill(&mut self) {
+    fn refill(&mut self) -> Result<(), MatchError> {
         if self.offset > self.line.len() {
             self.pending = None;
-            return;
+            return Ok(());
         }
-        let Some((start, leftmost_end)) = self.pattern.search_leftmost(self.line, self.offset)
+        let Some((start, leftmost_end)) = self.pattern.search_leftmost(self.line, self.offset)?
         else {
             self.pending = None;
-            return;
+            return Ok(());
         };
         let end = self
             .pattern
-            .longest_end_at(self.line, start)
+            .longest_end_at(self.line, start)?
             .unwrap_or(leftmost_end);
         // Advance the next search past the match we just found.
-        // Zero-length matches advance past the current character to avoid
-        // spinning forever and to prevent resuming in the middle of a multi-byte sequence.
+        // Zero-length matches advance past one character to avoid spinning
+        // forever. In a byte locale, every byte is a character.
         self.offset = if end > start {
             end
+        } else if self.byte_locale {
+            start + 1
         } else {
             start + utf8_char_step(self.line, start)
         };
         self.pending = Some((start, end));
+        Ok(())
     }
 }
 
@@ -297,7 +353,7 @@ struct CompiledPattern {
 }
 
 impl CompiledPattern {
-    fn compile(pattern: &str, config: &Config) -> UResult<Self> {
+    fn compile(pattern: &str, config: &Config, encoding: OnigEncoding) -> UResult<Self> {
         let mut syntax = *match config.regex_mode {
             RegexMode::Fixed => Syntax::asis(),
             RegexMode::Basic => Syntax::grep(),
@@ -344,6 +400,13 @@ impl CompiledPattern {
             pattern
         };
 
+        let null_data_normalized = if config.null_data {
+            Some(normalize_null_data_dollar(pattern, config.regex_mode))
+        } else {
+            None
+        };
+        let pattern = null_data_normalized.as_deref().unwrap_or(pattern);
+
         if config.regex_mode == RegexMode::Perl {
             // GNU grep supports `(?P<name>...)`.
             // Unfortunately, the onig crate defines the OP2 flag without the
@@ -364,17 +427,24 @@ impl CompiledPattern {
         // for `.` and negated bracket expressions `[^...]`, but PCRE keeps its
         // existing non-DOTALL behavior. The GNU `pcre-context` test documents
         // this as current behavior until PCRE2.
-        if config.null_data && matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
-            options |= RegexOptions::REGEX_OPTION_MULTILINE;
-            syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_NOT_NEWLINE_IN_NEGATIVE_CC);
+        if config.null_data {
+            options |= RegexOptions::REGEX_OPTION_SINGLELINE;
+            if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
+                options |= RegexOptions::REGEX_OPTION_MULTILINE;
+                syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_NOT_NEWLINE_IN_NEGATIVE_CC);
+            }
+            if config.regex_mode != RegexMode::Fixed {
+                syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_AZ_BUF_ANCHOR);
+            }
         }
 
         fn compile_with(
             pattern: &str,
             syntax: &Syntax,
             options: RegexOptions,
+            encoding: OnigEncoding,
         ) -> UResult<OnigRegex> {
-            OnigRegex::compile(pattern, syntax, options).map_err(|err| {
+            OnigRegex::compile(pattern, syntax, options, encoding).map_err(|err| {
                 // A reversed range like `[b-a]` is ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS.
                 // GNU grep reports it simply as "Invalid range end" (no pattern
                 // echoed), so translate this code to match its diagnostic.
@@ -386,11 +456,12 @@ impl CompiledPattern {
             })
         }
 
-        let leftmost = compile_with(pattern, &syntax, options)?;
+        let leftmost = compile_with(pattern, &syntax, options, encoding)?;
         let longest_anchored = compile_with(
             pattern,
             &syntax,
             options | RegexOptions::REGEX_OPTION_FIND_LONGEST,
+            encoding,
         )?;
         Ok(Self {
             leftmost,
@@ -399,24 +470,28 @@ impl CompiledPattern {
     }
 
     /// Find the leftmost match starting at or after `offset`.
-    fn search_leftmost(&self, line: &[u8], offset: usize) -> Option<(usize, usize)> {
+    fn search_leftmost(
+        &self,
+        line: &[u8],
+        offset: usize,
+    ) -> Result<Option<(usize, usize)>, MatchError> {
         let mut region = Region::new();
-        self.leftmost.search(line, offset, Some(&mut region))?;
-        region.pos(0)
+        let res = self.leftmost.search(line, offset, Some(&mut region))?;
+        Ok(res.and(region.pos(0)))
     }
 
     /// Given a known leftmost start `start`, return the longest extent
     /// of a match anchored exactly there = POSIX leftmost-longest end.
-    fn longest_end_at(&self, line: &[u8], start: usize) -> Option<usize> {
+    fn longest_end_at(&self, line: &[u8], start: usize) -> Result<Option<usize>, MatchError> {
         let mut region = Region::new();
         self.longest_anchored
-            .match_at(line, start, Some(&mut region));
-        region.pos(0).map(|(_, end)| end)
+            .match_at(line, start, Some(&mut region))?;
+        Ok(region.pos(0).map(|(_, end)| end))
     }
 
     /// True if any match exists in `line` (including zero-length).
-    fn is_match(&self, line: &[u8]) -> bool {
-        self.leftmost.search(line, 0, None).is_some()
+    fn is_match(&self, line: &[u8]) -> Result<bool, MatchError> {
+        Ok(self.leftmost.search(line, 0, None)?.is_some())
     }
 }
 
@@ -432,7 +507,12 @@ unsafe impl Send for OnigRegex {}
 unsafe impl Sync for OnigRegex {}
 
 impl OnigRegex {
-    fn compile(pattern: &str, syntax: &Syntax, options: RegexOptions) -> Result<Self, OnigError> {
+    fn compile(
+        pattern: &str,
+        syntax: &Syntax,
+        options: RegexOptions,
+        encoding: OnigEncoding,
+    ) -> Result<Self, OnigError> {
         let pattern = pattern.as_bytes();
         let mut raw = null_mut();
         let mut error = onig_sys::OnigErrorInfo {
@@ -448,8 +528,8 @@ impl OnigRegex {
 
         let mut compile_info = onig_sys::OnigCompileInfo {
             num_of_elements: 5,
-            pattern_enc: &raw mut OnigEncodingUTF8,
-            target_enc: &raw mut OnigEncodingUTF8,
+            pattern_enc: encoding,
+            target_enc: encoding,
             syntax: syntax as *const Syntax as *mut Syntax as *mut onig_sys::OnigSyntaxType,
             option: options.bits(),
             case_fold_flag,
@@ -458,7 +538,7 @@ impl OnigRegex {
         let _guard = ONIG_NEW_MUTEX.lock().unwrap();
         // SAFETY: `pattern` supplies a valid start/end pointer pair for the
         // duration of the call, and `compile_info` uses Oniguruma's built-in
-        // UTF-8 encoding plus a syntax value borrowed from the safe wrapper.
+        // encoding plus a syntax value borrowed from the safe wrapper.
         let result = unsafe {
             onig_sys::onig_new_deluxe(
                 &mut raw,
@@ -475,7 +555,12 @@ impl OnigRegex {
         }
     }
 
-    fn search(&self, line: &[u8], offset: usize, region: Option<&mut Region>) -> Option<usize> {
+    fn search(
+        &self,
+        line: &[u8],
+        offset: usize,
+        region: Option<&mut Region>,
+    ) -> Result<Option<usize>, MatchError> {
         debug_assert!(offset <= line.len());
         // SAFETY: `offset` is bounded by `line.len()`, all byte pointers are
         // derived from `line`, and `region_ptr` preserves `onig::Region`'s
@@ -496,7 +581,12 @@ impl OnigRegex {
         onig_match_result(result)
     }
 
-    fn match_at(&self, line: &[u8], offset: usize, region: Option<&mut Region>) -> Option<usize> {
+    fn match_at(
+        &self,
+        line: &[u8],
+        offset: usize,
+        region: Option<&mut Region>,
+    ) -> Result<Option<usize>, MatchError> {
         debug_assert!(offset <= line.len());
         // SAFETY: `offset` is bounded by `line.len()`, all byte pointers are
         // derived from `line`, and `region_ptr` preserves `onig::Region`'s
@@ -544,21 +634,23 @@ fn region_ptr(region: Option<&mut Region>) -> *mut onig_sys::OnigRegion {
     })
 }
 
-fn onig_match_result(result: i32) -> Option<usize> {
+fn onig_match_result(result: i32) -> Result<Option<usize>, MatchError> {
     if result >= 0 {
-        Some(result as usize)
+        Ok(Some(result as usize))
     } else if result == onig_sys::ONIG_MISMATCH {
-        None
+        Ok(None)
+    } else if result == ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
+        || result == ONIGERR_MATCH_STACK_LIMIT_OVER
+    {
+        Err(MatchError::RetryLimit)
     } else {
-        panic!(
-            "Onig: Regex match error: {}",
-            onig_error_message(result, null())
-        );
+        Err(MatchError::Other(onig_error_message(result, null())))
     }
 }
 
 fn onig_error_message(code: i32, info: *const onig_sys::OnigErrorInfo) -> String {
     let mut buff = [0; onig_sys::ONIG_MAX_ERROR_MESSAGE_LEN as usize];
+    // SAFETY: `buff` has Oniguruma's max message size; `info` is only read when set.
     let len = unsafe { onig_sys::onig_error_code_to_str(buff.as_mut_ptr(), code, info) };
     String::from_utf8_lossy(&buff[..len as usize]).into_owned()
 }
@@ -698,9 +790,91 @@ fn find_bracket_subexpr_end(pattern: &[u8], start: usize, delimiter: u8) -> Opti
         .map(|i| i + 2)
 }
 
+/// Under `-z`, GNU grep's `$` matches only at the very end of the record, but
+/// Oniguruma's `$` also matches before a final newline. Rewrite anchor `$` to `\z`.
+fn normalize_null_data_dollar(pattern: &str, mode: RegexMode) -> String {
+    if mode == RegexMode::Fixed || !pattern.contains(['$', '\\']) {
+        return pattern.to_string();
+    }
+
+    let bytes = pattern.as_bytes();
+    let mut out = Vec::with_capacity(pattern.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if mode == RegexMode::Perl && bytes.get(i + 1) == Some(&b'Q') => {
+                // `\Q...\E` is literal text: copy it untouched.
+                let end = pattern[i..].find("\\E").map_or(bytes.len(), |n| i + n + 2);
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+            }
+            b'\\' => {
+                // Outside -P, `\A`, `\Z` and `\z` are plain letters; the `\z` operator
+                // is enabled only for the rewrite.
+                let next = bytes.get(i + 1);
+                if mode == RegexMode::Perl || !matches!(next, Some(b'A' | b'Z' | b'z')) {
+                    out.push(b'\\');
+                }
+                i += 1;
+                if i < bytes.len() {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'[' => {
+                let end = bracket_end(bytes, i + 1, mode);
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+            }
+            b'$' => {
+                let is_anchor = mode != RegexMode::Basic || {
+                    let rest = &bytes[i + 1..];
+                    rest.is_empty() || rest.starts_with(b"\\)") || rest.starts_with(b"\\|")
+                };
+                out.extend_from_slice(if is_anchor { b"\\z" } else { b"\\$" });
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+
+    // Only ASCII bytes were inserted or removed, so the result is still UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| pattern.to_string())
+}
+
+/// Index just past the `]` closing the bracket expression whose body starts at `start`.
+fn bracket_end(pattern: &[u8], start: usize, mode: RegexMode) -> usize {
+    if mode != RegexMode::Perl {
+        return scan_bracket(pattern, start).1;
+    }
+    // PCRE: a backslash escapes the next byte, and a leading `]` is literal.
+    let mut i = start;
+    if pattern.get(i) == Some(&b'^') {
+        i += 1;
+    }
+    let body_start = i;
+    while i < pattern.len() {
+        match pattern[i] {
+            b']' if i != body_start => return i + 1,
+            b'\\' => i += 2,
+            b'[' if pattern.get(i + 1) == Some(&b':') => {
+                i = find_bracket_subexpr_end(pattern, i + 2, b':').unwrap_or(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    pattern.len()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{has_confusing_bracket, plain_literal, utf8_char_step};
+    use super::{
+        MatchError, has_confusing_bracket, match_error_message, onig_match_result, plain_literal,
+        utf8_char_step,
+    };
     use crate::RegexMode;
 
     #[test]
@@ -822,5 +996,18 @@ mod tests {
         ] {
             assert!(!has_confusing_bracket(p.as_bytes()), "pattern {p:?}");
         }
+    }
+
+    #[test]
+    fn unexpected_onig_match_error_is_returned_not_a_panic() {
+        assert_eq!(onig_match_result(5), Ok(Some(5)));
+        assert_eq!(onig_match_result(onig_sys::ONIG_MISMATCH), Ok(None));
+        let err = onig_match_result(onig_sys::ONIGERR_MEMORY).unwrap_err();
+        assert!(matches!(err, MatchError::Other(_)));
+        assert!(!match_error_message(err, RegexMode::Basic).is_empty());
+        assert_eq!(
+            match_error_message(MatchError::RetryLimit, RegexMode::Perl),
+            "exceeded PCRE's backtracking limit"
+        );
     }
 }
