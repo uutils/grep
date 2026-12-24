@@ -173,6 +173,22 @@ fn read_pattern_file(path: &OsStr) -> UResult<String> {
     contents.map_err(|err| read_error(label, &err))
 }
 
+/// Split the non-empty contents of a `-f` pattern file into its lines.
+///
+/// In Windows text mode a trailing CR is dropped from input lines unless
+/// `-U/--binary` is given; `strip_cr` applies that same rule to each pattern
+/// line, so a CRLF pattern file matches CRLF input.
+fn pattern_file_lines(contents: &str, strip_cr: bool) -> impl Iterator<Item = &str> {
+    let body = contents.strip_suffix('\n').unwrap_or(contents);
+    body.split('\n').map(move |line| {
+        if strip_cr {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        }
+    })
+}
+
 #[uucore::main(no_signals)]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let args = expand_num_shorthand(args);
@@ -243,8 +259,9 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         .get_one::<ColorMode>("color")
         .copied()
         .unwrap_or(ColorMode::Never);
-    #[cfg(windows)]
-    let binary = matches.get_flag("binary");
+    // On Windows, text mode drops a trailing CR from every input line unless
+    // `-U/--binary` is given; pattern files read with `-f` follow the same rule.
+    let strip_cr = cfg!(windows) && !matches.get_flag("binary");
 
     let matcher_mode_count = [extended_regexp, fixed_strings, basic_regexp, perl_regexp]
         .into_iter()
@@ -283,10 +300,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
         for contents in &pattern_strings {
             if !contents.is_empty() {
-                let body = contents.strip_suffix('\n').unwrap_or(contents);
-                for line in body.split('\n') {
-                    patterns.push(line);
-                }
+                patterns.extend(pattern_file_lines(contents, strip_cr));
             }
         }
 
@@ -454,7 +468,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         exclude_dir_globs,
         label,
         #[cfg(windows)]
-        strip_cr: !binary,
+        strip_cr,
         binary_mode,
         max_count,
         before_context,
@@ -1234,5 +1248,26 @@ mod long_option_tests {
         for (name, expected) in cases {
             assert_eq!(long_option_takes_next_arg(name), *expected, "{name:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pattern_file_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_file_lines_drop_cr_only_when_asked() {
+        assert_eq!(
+            pattern_file_lines("a\r\nb\r\n", true).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            pattern_file_lines("a\r\nb\r\n", false).collect::<Vec<_>>(),
+            ["a\r", "b\r"]
+        );
+        assert_eq!(
+            pattern_file_lines("a\r\nb", false).collect::<Vec<_>>(),
+            ["a\r", "b"]
+        );
     }
 }

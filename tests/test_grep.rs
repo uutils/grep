@@ -2265,6 +2265,47 @@ fn crlf_line_endings_are_stripped_on_output() {
 }
 
 #[test]
+fn crlf_pattern_file_matches_crlf_input() {
+    // In Windows text mode a CRLF pattern file must match CRLF input: the
+    // trailing CR is dropped from both, as GNU grep does.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("patterns", "x\r\ny\r\n");
+    scene.fixtures.write("input", "x\r\ny\r\nz\r\n");
+    c.args(&["-x", "-f", "patterns", "input"])
+        .succeeds()
+        .stdout_only(if cfg!(windows) {
+            "x\ny\n"
+        } else {
+            "x\r\ny\r\n"
+        });
+}
+
+#[test]
+fn crlf_pattern_file_from_stdin_matches_crlf_input() {
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("input", "x\r\ny\r\nz\r\n");
+    c.args(&["-x", "-f", "-", "input"])
+        .pipe_in("x\r\ny\r\n")
+        .succeeds()
+        .stdout_only(if cfg!(windows) {
+            "x\ny\n"
+        } else {
+            "x\r\ny\r\n"
+        });
+}
+
+#[test]
+fn dash_u_keeps_cr_in_crlf_pattern_file() {
+    // `-U` disables the text-mode CR stripping for both patterns and input.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("patterns", "x\r\ny\r\n");
+    scene.fixtures.write("input", "x\r\ny\r\nz\r\n");
+    c.args(&["-U", "-x", "-f", "patterns", "input"])
+        .succeeds()
+        .stdout_only("x\r\ny\r\n");
+}
+
+#[test]
 fn empty_line_matches_anchored_empty_pattern() {
     let (_s, mut c) = ucmd();
     c.args(&["^$"])
