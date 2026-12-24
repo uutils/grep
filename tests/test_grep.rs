@@ -2502,7 +2502,7 @@ fn fast_path_binary_detected_after_a_printed_line() {
 
 #[test]
 fn only_matching_with_context() {
-    // `only_matching` should override any context arguments.
+    // `only_matching` prints only the matches, not the context lines.
     let input = "aa\nbb\ncc\nxx\n";
 
     let (_s, mut c) = ucmd();
@@ -2529,10 +2529,7 @@ fn only_matching_with_context() {
         .pipe_in("aa\nbb\ncc\nxx\n")
         .succeeds()
         .stdout_only("4:xx\n");
-}
 
-#[test]
-fn only_matching_with_context_keeps_group_separator() {
     // `-o` does not print context lines, but like GNU grep it still prints the
     // separator between context groups that are not adjacent.
     let input = "foo 1\nline 2\nline 3\nfoo 4\nline 5\n";
