@@ -53,6 +53,14 @@ fn bre_default_metacharacters(#[case] pattern: &str, #[case] input: &str, #[case
 )]
 // Leading `*` is literal in BRE.
 #[case("*foo", "*foo\nfoo\n**foo\n", "*foo\n**foo\n")]
+// `\s` and `\S` work as in ERE.
+#[case(r"\s", "a b\nxy\n\t\n", "a b\n\t\n")]
+#[case(r"\S", "  \na b\nxy\n", "a b\nxy\n")]
+#[case(r"\s\+", "a b\na  b\nab\n", "a b\na  b\n")]
+#[case(r"a\s\{2\}b", "a b\na  b\n", "a  b\n")]
+// The backslash is literal in a bracket expression or when escaped.
+#[case(r"[\s]", "s\n\\\n \n", "s\n\\\n")]
+#[case(r"\\s", "\\s\n \ns\n", "\\s\n")]
 fn bre_gnu_extensions(#[case] pattern: &str, #[case] input: &str, #[case] expected: &str) {
     let (_s, mut c) = ucmd();
     c.args(&[pattern])
@@ -2830,6 +2838,7 @@ fn ere_trailing_backslash_is_error() {
 #[rstest]
 #[case::dot(&["z.z"], b"z\xe4\xb8\xadz\n")]
 #[case::not_space(&["-E", r"z\Sz"], b"z\xe4\xb8\xadz\n")]
+#[case::not_space_basic(&["-G", r"z\Sz"], b"z\xe4\xb8\xadz\n")]
 #[case::negated_bracket(&["z[^a]z"], b"z\xe4\xb8\xadz\n")]
 #[case::perl(&["-P", "z.z"], b"z\xe4\xb8\xadz\n")]
 #[case::after_truncated(&["-o", ".z"], b"\xe4\xb8\xadz\n")]

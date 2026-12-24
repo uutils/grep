@@ -434,6 +434,8 @@ impl CompiledPattern {
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
             // GNU grep supports \` and \' as buffer anchors in BRE and ERE.
             syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_GNU_BUF_ANCHOR);
+            // `\s` and `\S` are GNU extensions in BRE too.
+            syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_S_WHITE_SPACE);
         }
         if config.regex_mode == RegexMode::Extended {
             // GNU grep -E reads an unmatched `)` as a literal.
