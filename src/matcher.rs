@@ -371,6 +371,8 @@ impl CompiledPattern {
         if config.regex_mode == RegexMode::Extended {
             // GNU grep -E reads an unmatched `)` as a literal.
             syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_ALLOW_UNMATCHED_CLOSE_SUBEXP);
+            // In POSIX ERE, a backslash in a bracket expression is a literal: `[\]` is valid.
+            syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
         }
 
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
