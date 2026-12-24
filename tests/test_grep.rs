@@ -53,12 +53,31 @@ fn bre_default_metacharacters(#[case] pattern: &str, #[case] input: &str, #[case
 )]
 // Leading `*` is literal in BRE.
 #[case("*foo", "*foo\nfoo\n**foo\n", "*foo\n**foo\n")]
+// GNU supports \s and \S extensions in BRE, as well as \w and \W.
+#[case(r"\s", "a b\nxy\n\t\n", "a b\n\t\n")]
+#[case(r"\S", "  \na b\nxy\n", "a b\nxy\n")]
+#[case(r"\s\+", "a b\na  b\nab\n", "a b\na  b\n")]
+// Inside a bracket expression the backslash stays literal.
+#[case(r"[\s]", "s\n\\\n \n", "s\n\\\n")]
 fn bre_gnu_extensions(#[case] pattern: &str, #[case] input: &str, #[case] expected: &str) {
     let (_s, mut c) = ucmd();
     c.args(&[pattern])
         .pipe_in(input)
         .succeeds()
         .stdout_only(expected);
+}
+
+#[test]
+fn bre_whitespace_escapes_do_not_match_invalid_utf8() {
+    let (scene, _) = ucmd();
+    scene.fixtures.write_bytes("in", b"\x82\n");
+    for pattern in [r"^\s$", r"^\S$"] {
+        let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+        c.env("LC_ALL", "C.UTF-8")
+            .args(&[pattern, "in"])
+            .fails_with_code(1)
+            .no_output();
+    }
 }
 
 #[rstest]
