@@ -51,11 +51,7 @@ pub struct Matcher<'a> {
 
 impl<'a> Matcher<'a> {
     pub fn compile(config: &'a Config<'a>) -> UResult<Self> {
-        // C and POSIX use single-byte characters. Keep UTF-8 matching for other locales.
-        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-            .into_iter()
-            .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
-        let byte_locale = locale.is_some_and(|value| value == "C" || value == "POSIX");
+        let byte_locale = byte_locale();
         let encoding = regex_encoding(byte_locale);
         let mut patterns = Vec::with_capacity(config.patterns.len());
         for raw in config.patterns {
@@ -178,6 +174,17 @@ impl<'a> Matcher<'a> {
             true
         }
     }
+}
+
+/// Whether the current locale uses single-byte (`C` or `POSIX`) characters.
+///
+/// POSIX says the `C` locale is in effect when none of `LC_ALL`, `LC_CTYPE`
+/// and `LANG` is set, so an unset locale is a byte locale too.
+pub(crate) fn byte_locale() -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .is_none_or(|value| value == "C" || value == "POSIX")
 }
 
 fn regex_encoding(byte_locale: bool) -> OnigEncoding {
