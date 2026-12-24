@@ -531,6 +531,57 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     searcher.finish()
 }
 
+fn parse_count_digits(digits: &str, limit: u64) -> Option<u64> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut value = 0u64;
+    for byte in digits.bytes() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'))
+            .min(limit);
+    }
+    Some(value)
+}
+
+fn split_count_sign(value: &str) -> (bool, &str) {
+    let trimmed = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    match trimmed.as_bytes().first() {
+        Some(b'-') => (true, &trimmed[1..]),
+        Some(b'+') => (false, &trimmed[1..]),
+        _ => (false, trimmed),
+    }
+}
+
+/// GNU grep accepts leading whitespace, an optional sign and arbitrarily
+/// large numbers for `-m`. A negative non-zero count means no limit, while
+/// overflow saturates.
+fn parse_max_count(value: &str) -> Result<u64, String> {
+    let (negative, digits) = split_count_sign(value);
+    let Some(magnitude) = parse_count_digits(digits, u64::MAX) else {
+        return Err("invalid max count".to_string());
+    };
+    if negative && magnitude != 0 {
+        Ok(u64::MAX)
+    } else {
+        Ok(magnitude)
+    }
+}
+
+/// Context lengths use the same lenient syntax as `-m`, except that negative
+/// values other than `-0` are rejected.
+fn parse_context_length(value: &str) -> Result<usize, String> {
+    let (negative, digits) = split_count_sign(value);
+    let Some(magnitude) = parse_count_digits(digits, usize::MAX as u64) else {
+        return Err("invalid context length argument".to_string());
+    };
+    if negative && magnitude != 0 {
+        return Err("invalid context length argument".to_string());
+    }
+    Ok(magnitude as usize)
+}
+
 pub fn uu_app() -> Command {
     Command::new("grep")
         .version(env!("CARGO_PKG_VERSION"))
@@ -672,7 +723,8 @@ pub fn uu_app() -> Command {
                 .long("max-count")
                 .value_name("NUM")
                 .help("stop after NUM selected lines")
-                .value_parser(clap::value_parser!(u64)),
+                .value_parser(parse_max_count)
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("byte_offset")
@@ -858,7 +910,8 @@ pub fn uu_app() -> Command {
                 .long("before-context")
                 .value_name("NUM")
                 .help("print NUM lines of leading context")
-                .value_parser(clap::value_parser!(usize)),
+                .value_parser(parse_context_length)
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("after_context")
@@ -866,7 +919,8 @@ pub fn uu_app() -> Command {
                 .long("after-context")
                 .value_name("NUM")
                 .help("print NUM lines of trailing context")
-                .value_parser(clap::value_parser!(usize)),
+                .value_parser(parse_context_length)
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("context")
@@ -874,7 +928,8 @@ pub fn uu_app() -> Command {
                 .long("context")
                 .value_name("NUM")
                 .help("print NUM lines of output context")
-                .value_parser(clap::value_parser!(usize)),
+                .value_parser(parse_context_length)
+                .allow_hyphen_values(true),
         )
         .arg(
             Arg::new("group_separator")
