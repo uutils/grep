@@ -1879,6 +1879,29 @@ fn recursive_implicit_cwd_strips_dot_prefix() {
         .stdout_is("only.txt:grep me\n");
 }
 
+// An implicit "." search root (no path operand with -r) is not tested against
+// --exclude-dir, so a pattern like `.*` must only exclude hidden child
+// directories, not the whole search. An explicit "." is still excluded.
+#[test]
+fn exclude_dir_dot_does_not_exclude_implicit_cwd() {
+    let (scene, _) = ucmd();
+    scene.fixtures.mkdir_all("hidden-dir");
+    scene.fixtures.write("hidden-dir/inner.txt", "hay\n");
+    scene.fixtures.write("visible.txt", "hay\n");
+
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.current_dir(scene.fixtures.as_string())
+        .args(&["-r", "--exclude-dir=.*", "hay"])
+        .succeeds()
+        .stdout_is("visible.txt:hay\n");
+
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.current_dir(scene.fixtures.as_string())
+        .args(&["-r", "--exclude-dir=.*", "hay", "."])
+        .fails_with_code(1)
+        .no_output();
+}
+
 // exclude-dir filters whole directories; like GNU grep, trailing
 // slashes in the name are ignored.
 #[rstest]
