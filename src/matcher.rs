@@ -382,11 +382,10 @@ impl CompiledPattern {
             ));
         }
 
+        let invalid_interval = || USimpleError::new(2, "Invalid content of \\{\\}".to_string());
+
         if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern.as_bytes()) {
-            return Err(USimpleError::new(
-                2,
-                "Invalid content of \\{\\}".to_string(),
-            ));
+            return Err(invalid_interval());
         }
 
         let mut normalized_pattern = None;
@@ -412,10 +411,7 @@ impl CompiledPattern {
                 OnigRegex::compile(pattern, &strict, RegexOptions::REGEX_OPTION_NONE, encoding)
                 && err.code == ONIGERR_UPPER_SMALLER_THAN_LOWER_IN_REPEAT_RANGE
             {
-                return Err(USimpleError::new(
-                    2,
-                    "Invalid content of \\{\\}".to_string(),
-                ));
+                return Err(invalid_interval());
             }
         }
 
