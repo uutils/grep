@@ -1559,6 +1559,47 @@ fn color_on_a_terminal_needs_option_and_term_not_dumb(
 }
 
 #[test]
+fn grep_colors_selected_and_context_line() {
+    let (_s, mut c) = ucmd();
+    c.env("GREP_COLORS", "sl=1:cx=2")
+        .args(&["--color=always", "-A1", "foo"])
+        .pipe_in("foo bar\nbaz\n")
+        .succeeds()
+        .stdout_only(
+            "\x1b[1m\x1b[K\x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\x1b[1m\x1b[K bar\x1b[m\x1b[K\n\
+             \x1b[2m\x1b[Kbaz\x1b[m\x1b[K\n",
+        );
+
+    let (_s, mut c) = ucmd();
+    c.env("GREP_COLORS", "sl=1:cx=2:rv")
+        .args(&["--color=always", "-v", "-B1", "baz"])
+        .pipe_in("foo bar\nbaz\n")
+        .succeeds()
+        .stdout_only("\x1b[2m\x1b[Kfoo bar\x1b[m\x1b[K\n");
+
+    // Each gap between matches reopens the selected-line color.
+    let (_s, mut c) = ucmd();
+    c.env("GREP_COLORS", "sl=1:ms=31")
+        .args(&["--color=always", "foo"])
+        .pipe_in("a foo b foo c\n")
+        .succeeds()
+        .stdout_only(
+            "\x1b[1m\x1b[Ka \x1b[31m\x1b[Kfoo\x1b[m\x1b[K\x1b[1m\x1b[K b \x1b[31m\x1b[Kfoo\x1b[m\x1b[K\x1b[1m\x1b[K c\x1b[m\x1b[K\n",
+        );
+
+    // Without -v, rv does not swap the two colors.
+    let (_s, mut c) = ucmd();
+    c.env("GREP_COLORS", "sl=1:cx=2:rv")
+        .args(&["--color=always", "-A1", "foo"])
+        .pipe_in("foo bar\nbaz\n")
+        .succeeds()
+        .stdout_only(
+            "\x1b[1m\x1b[K\x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\x1b[1m\x1b[K bar\x1b[m\x1b[K\n\
+             \x1b[2m\x1b[Kbaz\x1b[m\x1b[K\n",
+        );
+}
+
+#[test]
 fn grep_colors_mt_sets_match_color() {
     // `mt` in GREP_COLORS sets the matched-text color (equivalent to ms + mc).
     let (_s, mut c) = ucmd();

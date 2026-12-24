@@ -94,11 +94,36 @@ impl<'a> OutputWriter<'a> {
             view.line.is_empty(),
         )?;
 
+        // GNU grep wraps the content of each line in the selected-line or
+        // context-line color when `sl=`/`cx=` is set, with match highlights
+        // nested inside. `rv` swaps the two colors for selected lines under -v.
+        let colors = &self.config.color_config;
+        let (selected_color, context_color) = if self.config.invert_match && colors.reverse_video {
+            (colors.context_line, colors.selected_line)
+        } else {
+            (colors.selected_line, colors.context_line)
+        };
+        let line_color = if view.is_match {
+            selected_color
+        } else {
+            context_color
+        };
+        let line_colored = self.config.use_color && !line_color.is_empty() && !view.line.is_empty();
+        let mut line_open = false;
+        if line_colored {
+            self.write_colored_prefix(line_color)?;
+            line_open = true;
+        }
+
         let mut last_end = 0;
 
         if self.config.use_color && view.is_match && !view.match_positions.is_empty() {
             for &(start, end) in view.match_positions {
                 if start > last_end {
+                    if line_colored && !line_open {
+                        self.write_colored_prefix(line_color)?;
+                        line_open = true;
+                    }
                     self.out.write_all(&view.line[last_end..start])?;
                 }
                 if start < end {
@@ -107,13 +132,22 @@ impl<'a> OutputWriter<'a> {
                         self.config.color_config.matched_selected,
                         match_bytes,
                     )?;
+                    line_open = false;
                 }
                 last_end = end;
             }
         }
 
         if last_end < view.line.len() {
+            if line_colored && !line_open {
+                self.write_colored_prefix(line_color)?;
+                line_open = true;
+            }
             self.out.write_all(&view.line[last_end..])?;
+        }
+
+        if line_open {
+            self.write_colored_suffix()?;
         }
 
         self.write_terminator()?;
