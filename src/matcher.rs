@@ -389,6 +389,15 @@ impl CompiledPattern {
             ));
         }
 
+        // GNU grep reads an empty interval `{,}` (and `\{,\}` in a basic
+        // regexp) as `{0,}`. Oniguruma takes it literally in ERE and rejects
+        // it in BRE, so rewrite it before compiling. A `{,}` with nothing to
+        // repeat is a no-op in ERE, and literal text in BRE.
+        let filled_pattern = matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
+            .then(|| normalize_empty_intervals(pattern, config.regex_mode == RegexMode::Extended))
+            .flatten();
+        let pattern = filled_pattern.as_deref().unwrap_or(pattern);
+
         let mut normalized_pattern = None;
         let pattern = if config.regex_mode == RegexMode::Extended {
             if let Some((op, rest)) = strip_leading_repeat_operator(pattern) {
@@ -708,6 +717,89 @@ fn has_empty_interval(pattern: &[u8]) -> bool {
     false
 }
 
+/// Rewrite GNU's empty interval `{,}` (`\{,\}` in a basic regexp) to
+/// `{0,}`, or to nothing when it has no atom to repeat in an extended regexp.
+/// In a basic regexp an empty interval with nothing to repeat is literal text
+/// (drop the backslashes so Oniguruma reads it the same way). Returns `None`
+/// when the pattern has no empty interval.
+fn normalize_empty_intervals(pattern: &str, extended: bool) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut changed = false;
+    let mut after_atom = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let (matched_len, replacement): (usize, Option<&str>) = if extended {
+            if bytes[i..].starts_with(b"{,}") {
+                if after_atom || i == 0 {
+                    (3, Some("{0,}"))
+                } else {
+                    (3, Some(""))
+                }
+            } else {
+                (0, None)
+            }
+        } else if bytes[i..].starts_with(b"\\{,\\}") {
+            if after_atom {
+                (5, Some("\\{0,\\}"))
+            } else {
+                (5, Some("{,}"))
+            }
+        } else {
+            (0, None)
+        };
+
+        if let Some(replacement) = replacement {
+            if !changed {
+                out.clear();
+                changed = true;
+            }
+            out.push_str(&pattern[copied..i]);
+            out.push_str(replacement);
+            copied = i + matched_len;
+            i += matched_len;
+            // An empty interval without an atom stays non-repeatable (ERE),
+            // while a repeat of an atom leaves one behind.
+            if !(extended && !after_atom) {
+                after_atom = true;
+            }
+            continue;
+        }
+
+        match bytes[i] {
+            b'[' => {
+                i = scan_bracket(bytes, i + 1).1;
+                after_atom = true;
+            }
+            b'\\' => {
+                let next = bytes.get(i + 1).copied();
+                i += 2;
+                // In BRE, `\(`, `\)` and `\|` are group and alternation
+                // operators; every other escape is a repeatable atom.
+                after_atom = extended || !matches!(next, Some(b'(' | b'|'));
+            }
+            _ if extended && matches!(bytes[i], b'(' | b'|') => {
+                i += 1;
+                after_atom = false;
+            }
+            // `^` is an anchor at the start of an expression (or branch) and
+            // literal text after an atom, so it does not change the state.
+            b'^' if extended => i += 1,
+            _ => {
+                i += 1;
+                after_atom = true;
+            }
+        }
+    }
+    if changed {
+        out.push_str(&pattern[copied..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// True when `pattern` holds a bracket expression that looks like a misspelled
 /// character class, e.g. `[:space:]` instead of `[[:space:]]`. GNU grep rejects
 /// those: a bracket whose first and last characters are colons, that holds at
@@ -872,8 +964,8 @@ fn bracket_end(pattern: &[u8], start: usize, mode: RegexMode) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        MatchError, has_confusing_bracket, match_error_message, onig_match_result, plain_literal,
-        utf8_char_step,
+        MatchError, has_confusing_bracket, match_error_message, normalize_empty_intervals,
+        onig_match_result, plain_literal, utf8_char_step,
     };
     use crate::RegexMode;
 
@@ -962,6 +1054,67 @@ mod tests {
         assert_eq!(lit("abc", true, RegexMode::Basic), None);
         assert_eq!(lit("café", false, RegexMode::Fixed), None); // non-ASCII
         assert_eq!(lit("naïve", false, RegexMode::Basic), None);
+    }
+
+    #[test]
+    fn normalizes_empty_intervals() {
+        assert_eq!(
+            normalize_empty_intervals("fo{,}", true).as_deref(),
+            Some("fo{0,}")
+        );
+        assert_eq!(
+            normalize_empty_intervals("(ab){,}x{,}", true).as_deref(),
+            Some("(ab){0,}x{0,}")
+        );
+        assert_eq!(
+            normalize_empty_intervals("fo\\{,\\}", false).as_deref(),
+            Some("fo\\{0,\\}")
+        );
+        // No atom to repeat: ERE drops it, BRE keeps literal braces.
+        assert_eq!(
+            normalize_empty_intervals("a|{,}b", true).as_deref(),
+            Some("a|b")
+        );
+        assert_eq!(
+            normalize_empty_intervals("({,}a)", true).as_deref(),
+            Some("(a)")
+        );
+        assert_eq!(
+            normalize_empty_intervals("\\{,\\}", false).as_deref(),
+            Some("{,}")
+        );
+        assert_eq!(
+            normalize_empty_intervals("\\(\\{,\\}a\\|b\\)", false).as_deref(),
+            Some("\\({,}a\\|b\\)")
+        );
+        // An empty interval at the start still goes through the leading-repeat
+        // warning path, like `{0,}`.
+        assert_eq!(
+            normalize_empty_intervals("{,}a", true).as_deref(),
+            Some("{0,}a")
+        );
+        for (p, extended) in [
+            ("fo{,1}", true),
+            ("[{,}]", true),
+            ("\\{,}", true),
+            ("fo{,}", false),
+            ("fo{1,}", true),
+            ("\\{\\}", true),
+            ("[{,}]", false),
+            ("a\\{,\\}", true),
+            ("a\\{,\\}", false),
+        ] {
+            let expected = if p == "a\\{,\\}" && !extended {
+                Some("a\\{0,\\}")
+            } else {
+                None
+            };
+            assert_eq!(
+                normalize_empty_intervals(p, extended).as_deref(),
+                expected,
+                "pattern {p:?}, extended={extended}"
+            );
+        }
     }
 
     #[test]

@@ -2642,6 +2642,71 @@ fn ere_brace_without_interval_is_literal(
 }
 
 #[test]
+fn empty_interval_repeats_from_zero() {
+    // GNU reads `{,}` as `{0,}`, in extended and basic syntax.
+    for args in [&["-c", "bz\\{,\\}"][..], &["-c", "-E", "bz{,}"][..]] {
+        let (_s, mut c) = ucmd();
+        c.args(args)
+            .pipe_in("b\nbzzz\nq\n")
+            .succeeds()
+            .stdout_only("2\n");
+    }
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-xE", "(ab){,}x"])
+        .pipe_in("x\nababx\nax\n")
+        .succeeds()
+        .stdout_only("x\nababx\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["mo\\{,\\}"])
+        .pipe_in("mo\nmooo\nx\n")
+        .succeeds()
+        .stdout_only("mo\nmooo\n");
+}
+
+#[test]
+fn empty_interval_in_other_contexts() {
+    // With nothing to repeat, ERE treats it as a no-op and BRE as literal text.
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", "a|{,}b"])
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_only("a\nb\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", "({,}a)"])
+        .pipe_in("a\nb\n")
+        .succeeds()
+        .stdout_only("a\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["\\{,\\}"])
+        .pipe_in("{,}\nx\n")
+        .succeeds()
+        .stdout_only("{,}\n");
+
+    // Escaped braces in ERE, a bracket expression, and -F stay literal.
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", "-c", "a\\{,\\}"])
+        .pipe_in("a{,}\na\n")
+        .succeeds()
+        .stdout_only("1\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", "-c", "[{,}]"])
+        .pipe_in("{\n,\n}\nx\n")
+        .succeeds()
+        .stdout_only("3\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-F", "-c", "mo{,}"])
+        .pipe_in("mo\nmo{,}\n")
+        .succeeds()
+        .stdout_only("1\n");
+}
+
+#[test]
 fn ere_trailing_backslash_is_error() {
     // A trailing backslash does not panic during interval inspection.
     let (_s, mut c) = ucmd();
