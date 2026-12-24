@@ -389,6 +389,15 @@ impl CompiledPattern {
             ));
         }
 
+        if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
+            && interval_exceeds_limit(pattern.as_bytes(), config.regex_mode)
+        {
+            return Err(USimpleError::new(
+                2,
+                "Regular expression too big".to_string(),
+            ));
+        }
+
         let mut normalized_pattern = None;
         let pattern = if config.regex_mode == RegexMode::Extended {
             if let Some((op, rest)) = strip_leading_repeat_operator(pattern) {
@@ -674,6 +683,95 @@ fn strip_leading_interval_repeat(pattern: &str) -> Option<&str> {
     is_interval.then_some(&pattern[close + 1..])
 }
 
+/// GNU grep accepts interval counts up to 32767 and rejects larger ones with
+/// "Regular expression too big". Oniguruma's own limit is higher, so scan the
+/// pattern for intervals with an oversized bound before compiling it.
+fn interval_exceeds_limit(pattern: &[u8], mode: RegexMode) -> bool {
+    let mut i = 0;
+    while i < pattern.len() {
+        match pattern[i] {
+            b'\\' => {
+                if mode == RegexMode::Basic && pattern.get(i + 1) == Some(&b'{') {
+                    let start = i + 2;
+                    if let Some(rel_end) = pattern[start..]
+                        .windows(2)
+                        .position(|window| window == b"\\}")
+                    {
+                        let end = start + rel_end;
+                        if let Some(too_big) = interval_too_big(&pattern[start..end]) {
+                            if too_big {
+                                return true;
+                            }
+                            i = end + 2;
+                            continue;
+                        }
+                    }
+                }
+                i += 2;
+            }
+            b'[' => i = scan_bracket(pattern, i + 1).1,
+            b'{' if mode == RegexMode::Extended => {
+                if let Some(rel_end) = pattern[i + 1..].iter().position(|&b| b == b'}') {
+                    let end = i + 1 + rel_end;
+                    if let Some(too_big) = interval_too_big(&pattern[i + 1..end]) {
+                        if too_big {
+                            return true;
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Parse an interval body such as `42`, `1,9` or `,9`. Returns `None` when the
+/// body is not a well-formed interval, otherwise whether a bound exceeds
+/// GNU grep's limit.
+fn interval_too_big(body: &[u8]) -> Option<bool> {
+    const MAX_REPEAT: u32 = 32767;
+    fn parse(digits: &[u8]) -> Option<u32> {
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(digits.iter().fold(0u32, |value, digit| {
+            value
+                .saturating_mul(10)
+                .saturating_add(u32::from(*digit - b'0'))
+        }))
+    }
+    let mut parts = body.split(|&b| b == b',');
+    let lower = parts.next()?;
+    let upper = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let bounds = match upper {
+        None => vec![parse(lower)?],
+        Some(upper) => {
+            let lower = if lower.is_empty() {
+                None
+            } else {
+                Some(parse(lower)?)
+            };
+            let upper = if upper.is_empty() {
+                None
+            } else {
+                Some(parse(upper)?)
+            };
+            if lower.is_none() && upper.is_none() {
+                return None;
+            }
+            lower.into_iter().chain(upper).collect()
+        }
+    };
+    Some(bounds.into_iter().any(|bound| bound > MAX_REPEAT))
+}
+
 /// Whether the extended `pattern` has an empty interval `{}` after something it
 /// could repeat. GNU grep rejects it; a `{}` at the start of the pattern or of
 /// an alternative or group, or after `^`, is literal text.
@@ -872,8 +970,8 @@ fn bracket_end(pattern: &[u8], start: usize, mode: RegexMode) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        MatchError, has_confusing_bracket, match_error_message, onig_match_result, plain_literal,
-        utf8_char_step,
+        MatchError, has_confusing_bracket, interval_too_big, match_error_message,
+        onig_match_result, plain_literal, utf8_char_step,
     };
     use crate::RegexMode;
 
@@ -996,6 +1094,18 @@ mod tests {
         ] {
             assert!(!has_confusing_bracket(p.as_bytes()), "pattern {p:?}");
         }
+    }
+
+    #[test]
+    fn interval_bounds_and_limit() {
+        assert_eq!(interval_too_big(b"42"), Some(false));
+        assert_eq!(interval_too_big(b"32768"), Some(true));
+        assert_eq!(interval_too_big(b"1,9"), Some(false));
+        assert_eq!(interval_too_big(b",32768"), Some(true));
+        assert_eq!(interval_too_big(b"32768,"), Some(true));
+        assert_eq!(interval_too_big(b"1,2,3"), None);
+        assert_eq!(interval_too_big(b","), None);
+        assert_eq!(interval_too_big(b"x"), None);
     }
 
     #[test]
