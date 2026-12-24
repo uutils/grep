@@ -2641,6 +2641,27 @@ fn ere_brace_without_interval_is_literal(
         .stdout_only("1\n");
 }
 
+#[rstest]
+#[case::closing(&[r"a[\]$"], "a\\\na\n", "a\\\n")]
+#[case::not_newline(&[r"[\n]"], "\\\nn\nx\n", "\\\nn\n")]
+#[case::range_start(&[r"[a\-z]"], "a\nm\n-\n", "a\nm\n")]
+#[case::negated(&[r"^[^\]$"], "\\\nk\n", "k\n")]
+#[case::after_bracket(&[r"^[]\]$"], "\\\n]\nk\n", "\\\n]\n")]
+#[case::null_data(&["-z", r"a[\]$"], "a\\", "a\\\0")]
+fn bracket_backslash_is_literal(
+    #[values("-G", "-E")] mode: &str,
+    #[case] args: &[&str],
+    #[case] input: &str,
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.arg(mode)
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
 #[test]
 fn ere_trailing_backslash_is_error() {
     // A trailing backslash does not panic during interval inspection.
