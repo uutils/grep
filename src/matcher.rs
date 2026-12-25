@@ -360,9 +360,19 @@ impl CompiledPattern {
             RegexMode::Extended => Syntax::gnu_regex(),
             RegexMode::Perl => Syntax::perl_ng(),
         };
+        // `Syntax::behavior()` drops the bits that the onig crate has no name for, so
+        // read and write the raw bits, once.
+        let raw_syntax = &raw mut syntax as *mut onig_sys::OnigSyntaxType;
+        // SAFETY: `Syntax` is a transparent wrapper around `OnigSyntaxType`.
+        let mut behavior = unsafe { onig_sys::onig_get_syntax_behavior(raw_syntax) };
+        // GNU grep rejects empty ranges like `[b-a]`, and with -P ranges like `[\d-z]`.
+        // onig_sys doesn't export the flag for the latter.
+        const ONIG_SYN_ALLOW_CHAR_TYPE_FOLLOWED_BY_MINUS_IN_CC: u32 = 1 << 27;
+        behavior &= !(onig_sys::ONIG_SYN_ALLOW_EMPTY_RANGE_IN_CC
+            | ONIG_SYN_ALLOW_CHAR_TYPE_FOLLOWED_BY_MINUS_IN_CC);
         if config.regex_mode != RegexMode::Fixed {
             // GNU grep supports `{,n}` as an alias for `{0,n}`.
-            syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_ALLOW_INTERVAL_LOW_ABBREV);
+            behavior |= onig_sys::ONIG_SYN_ALLOW_INTERVAL_LOW_ABBREV;
         }
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
             // GNU grep supports \` and \' as buffer anchors in BRE and ERE.
@@ -370,7 +380,7 @@ impl CompiledPattern {
         }
         if config.regex_mode == RegexMode::Extended {
             // GNU grep -E reads an unmatched `)` as a literal.
-            syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_ALLOW_UNMATCHED_CLOSE_SUBEXP);
+            behavior |= onig_sys::ONIG_SYN_ALLOW_UNMATCHED_CLOSE_SUBEXP;
         }
 
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
@@ -417,11 +427,20 @@ impl CompiledPattern {
                 SyntaxOperator::SYNTAX_OPERATOR_QMARK_CAPITAL_P_NAME.bits() << 32,
             );
             syntax.enable_operators(FIXED);
+
+            // As in PCRE, lookbehind alternatives may differ in length, and `\1`
+            // works next to named groups.
+            behavior |= onig_sys::ONIG_SYN_DIFFERENT_LEN_ALT_LOOK_BEHIND;
+            behavior &= !onig_sys::ONIG_SYN_CAPTURE_ONLY_NAMED_GROUP;
         }
 
         let mut options = RegexOptions::REGEX_OPTION_NONE;
         if config.ignore_case {
             options |= RegexOptions::REGEX_OPTION_IGNORECASE;
+        }
+        if config.regex_mode == RegexMode::Perl {
+            // In GNU grep -P, \d matches only ASCII digits [0-9].
+            options |= RegexOptions::from_bits_retain(onig_sys::ONIG_OPTION_DIGIT_IS_ASCII);
         }
         // In GNU grep's Basic/Extended modes, `-z` makes newline ordinary data
         // for `.` and negated bracket expressions `[^...]`, but PCRE keeps its
@@ -431,12 +450,14 @@ impl CompiledPattern {
             options |= RegexOptions::REGEX_OPTION_SINGLELINE;
             if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended) {
                 options |= RegexOptions::REGEX_OPTION_MULTILINE;
-                syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_NOT_NEWLINE_IN_NEGATIVE_CC);
+                behavior &= !onig_sys::ONIG_SYN_NOT_NEWLINE_IN_NEGATIVE_CC;
             }
             if config.regex_mode != RegexMode::Fixed {
                 syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_AZ_BUF_ANCHOR);
             }
         }
+
+        syntax.set_behavior(SyntaxBehavior::from_bits_retain(behavior));
 
         fn compile_with(
             pattern: &str,
