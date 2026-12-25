@@ -609,7 +609,20 @@ fn longest_match_semantics() {
 #[case::backslash(r"[[.\.]]", r"\")]
 #[case::literal_backslash(r"[\[.q.]]", r"q\")]
 #[case::dot("[[...]]", ".")]
-fn collating_symbols_in_brackets(
+#[case::equivalence("[[=q=]x]", "qx")]
+#[case::equivalence_negated("[^[=^=][:alnum:]]", r"-][\_+.")]
+#[case::equivalence_carets("[[=^=][=^=]]", "^")]
+#[case::equivalence_caret_and_hyphen("[[=^=][=-=]]", "-^")]
+#[case::equivalence_hyphen_first("[[=-=]^]", "-^")]
+#[case::equivalence_closing_bracket("[[=]=]]", "]")]
+#[case::equivalence_backslash(r"[[=\=]]", r"\")]
+#[case::equivalence_equal_sign("[[===]q]", "q")]
+#[case::equivalence_before_last_hyphen("[[=q=]-]", "q-")]
+#[case::equivalence_after_first_hyphen("[-[=q=]]", "q-")]
+#[case::equivalence_after_negated_hyphen("[^-[=q=][:digit:]]", r"xz^][\_+.")]
+#[case::equivalence_after_range("[x-z[=q=]]", "qxz")]
+#[case::equivalence_and_symbol("[[=q=][.x.]]", "qx")]
+fn collating_elements_in_brackets(
     #[values("-G", "-E")] mode: &str,
     #[case] pattern: &str,
     #[case] expected: &str,
@@ -626,13 +639,16 @@ fn collating_symbols_in_brackets(
 #[rstest]
 // `[[.[.]:alpha:]` is a bracket expression, followed by a literal `]`.
 #[case::not_a_class(&["[[.[.]:alpha:]]"], "p]\nq]\n", "p]\n")]
+#[case::equivalence_not_a_class(&["[[=[=]:alpha:]]"], "p]\nq]\n", "p]\n")]
+#[case::equivalence_multibyte(&["[[=é=]]"], "é\ne\n", "é\n")]
+#[case::equivalence_outside_bracket(&["[=q=]"], "q\n=\nx\n", "q\n=\n")]
 #[case::literal_after(&["[[.q.]]]"], "q]\nq\n", "q]\n")]
 #[case::escaped_bracket(&[r"\[[.q.]"], "[q\nq\n", "[q\n")]
 #[case::multibyte(&["[[.é.]]"], "é\ne\n", "é\n")]
 #[case::multibyte_range(&["[[.é.]-ë]"], "ê\ne\n", "ê\n")]
 #[case::fixed(&["-F", "[[.tab.]]"], "[[.tab.]]\ntab\n", "[[.tab.]]\n")]
 #[case::null_data(&["-z", "^[[.q.]$]$"], "$\0x\0q\0q\n\0", "$\0q\0")]
-fn collating_symbols_context(#[case] args: &[&str], #[case] input: &str, #[case] expected: &str) {
+fn collating_elements_context(#[case] args: &[&str], #[case] input: &str, #[case] expected: &str) {
     let (_s, mut c) = ucmd();
     c.env("LC_ALL", "en_US.UTF-8")
         .args(args)
@@ -656,7 +672,13 @@ fn collating_symbol_error_shows_the_original_pattern() {
 #[case::unclosed("[[.q]", "Unmatched [, [^, [:, [., or [=")]
 #[case::unclosed_bracket("[[.q.]", "Unmatched [, [^, [:, [., or [=")]
 #[case::reversed_range("[x-[.q.]]", "Invalid range end")]
-fn invalid_collating_symbol_is_error(
+#[case::equivalence_name("[[=qx=]]", "Invalid collation character")]
+#[case::equivalence_empty("[[==]]", "Invalid collation character")]
+#[case::equivalence_multibyte_in_c_locale("[[=é=]]", "Invalid collation character")]
+#[case::equivalence_unclosed("[[=q]", "Unmatched [, [^, [:, [., or [=")]
+#[case::equivalence_starts_range("[[=q=]-x]", "Invalid range end")]
+#[case::equivalence_ends_range("[q-[=x=]]", "Invalid range end")]
+fn invalid_collating_element_is_error(
     #[values("-G", "-E")] mode: &str,
     #[case] pattern: &str,
     #[case] message: &str,
