@@ -1719,6 +1719,13 @@ fn grep_colors_env_overrides() {
     "a foo\n",
     "\x1b[1m\x1b[Ka \x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\n",
 )]
+// GNU grep 3.12 opens the line color before every match, even with no text in between.
+#[case::adjacent_matches(
+    "sl=1",
+    &["foo"],
+    "foofoo\n",
+    "\x1b[1m\x1b[K\x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\x1b[1m\x1b[K\x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K\n",
+)]
 #[case::empty_context_line(
     "cx=2",
     &["-A2", "foo"],
