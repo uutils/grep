@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use uucore::error::{UResult, USimpleError};
 use uucore::show_warning;
 
+const INVALID_RANGE_END: &str = "Invalid range end";
 const UNMATCHED_BRACKET: &str = "Unmatched [, [^, [:, [., or [=";
 
 static ONIG_NEW_MUTEX: Mutex<()> = Mutex::new(());
@@ -407,9 +408,9 @@ impl CompiledPattern {
         // Last rewrite: the other ones do not expect escapes in brackets.
         let mut collating_rewritten = None;
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
-            && pattern.contains("[.")
+            && (pattern.contains("[.") || pattern.contains("[="))
         {
-            collating_rewritten = Some(rewrite_collating_symbols(pattern, byte_locale)?);
+            collating_rewritten = Some(rewrite_collating_elements(pattern, byte_locale)?);
             syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
         }
         let pattern = collating_rewritten.as_deref().unwrap_or(pattern);
@@ -452,7 +453,7 @@ impl CompiledPattern {
                     // GNU grep reports it simply as "Invalid range end" (no pattern
                     // echoed), so translate this code to match its diagnostic.
                     let message = match err.code {
-                        ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => "Invalid range end".to_string(),
+                        ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => INVALID_RANGE_END.to_string(),
                         ONIGERR_PREMATURE_END_OF_CHAR_CLASS
                             if config.regex_mode != RegexMode::Perl =>
                         {
@@ -937,9 +938,9 @@ fn bracket_end(pattern: &[u8], start: usize, mode: RegexMode) -> usize {
     pattern.len()
 }
 
-/// Replace the `[.c.]` in bracket expressions with `c`, as Oniguruma does not
-/// support collating symbols. In the result, a backslash in a bracket is an escape.
-fn rewrite_collating_symbols(pattern: &str, byte_locale: bool) -> UResult<String> {
+/// Replace the `[.c.]` and `[=c=]` in bracket expressions with `c`, as Oniguruma
+/// does not support them. In the result, a backslash in a bracket is an escape.
+fn rewrite_collating_elements(pattern: &str, byte_locale: bool) -> UResult<String> {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut rest = pattern;
     while let Some(c) = rest.chars().next() {
@@ -962,16 +963,36 @@ fn rewrite_collating_symbols(pattern: &str, byte_locale: bool) -> UResult<String
 
 fn rewrite_bracket_body(body: &str, byte_locale: bool, out: &mut String) -> UResult<()> {
     let mut rest = body;
+    if let Some(negated) = body.strip_prefix('^') {
+        out.push('^');
+        rest = negated;
+    }
+    let mut can_start_range = false;
+    let mut in_range = false;
     while let Some(c) = rest.chars().next() {
+        if c == '-' && can_start_range && !rest.starts_with("-]") {
+            out.push('-');
+            rest = &rest[1..];
+            can_start_range = false;
+            in_range = true;
+            continue;
+        }
+        can_start_range = !in_range;
         let mut element_len = c.len_utf8();
         if c == '['
             && let Some(delimiter @ (b':' | b'.' | b'=')) = rest.as_bytes().get(1).copied()
         {
             let end = find_bracket_subexpr_end(rest.as_bytes(), 2, delimiter);
-            if delimiter == b'.' {
+            if delimiter != b':' {
                 let end = end.ok_or_else(|| USimpleError::new(2, UNMATCHED_BRACKET.to_string()))?;
                 push_collating_character(&rest[2..end - 2], byte_locale, out)?;
                 rest = &rest[end..];
+                // An equivalence class is a set, so it cannot be a range endpoint.
+                let starts_range = rest.starts_with('-') && !rest.starts_with("-]");
+                if delimiter == b'=' && (in_range || starts_range) {
+                    return Err(USimpleError::new(2, INVALID_RANGE_END.to_string()));
+                }
+                in_range = false;
                 continue;
             }
             element_len = end.unwrap_or(element_len);
@@ -980,6 +1001,7 @@ fn rewrite_bracket_body(body: &str, byte_locale: bool, out: &mut String) -> URes
         }
         out.push_str(&rest[..element_len]);
         rest = &rest[element_len..];
+        in_range = false;
     }
     Ok(())
 }
