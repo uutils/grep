@@ -22,8 +22,10 @@ pub struct LineBuffer {
     next_line_start: u64,
     /// Set once a file read has returned EOF.
     eof: bool,
-    /// Whether input read so far contains a NUL byte. Only `read_line` keeps it up to date;
-    /// the chunked fast path scans each chunk itself.
+    /// Whether to look for NUL bytes in what is read.
+    detect_nul: bool,
+    /// Set once a NUL byte has been read, which makes the input binary from
+    /// that block on.
     has_nul: bool,
     /// The line terminator is typically NUL or LF.
     line_terminator: u8,
@@ -40,25 +42,29 @@ impl LineBuffer {
 
             next_line_start: 0,
             eof: false,
+            detect_nul: false,
             has_nul: false,
             line_terminator,
         }
     }
 
-    /// Reset the buffer to an empty state.
-    pub fn reset(&mut self) {
+    /// Reset the buffer to an empty state. `detect_nul` asks for NUL bytes to be
+    /// looked for in the next input; with -z they end lines and are never reported.
+    pub fn reset(&mut self, detect_nul: bool) {
         self.beg = 0;
         self.scan = 0;
         self.end = 0;
         self.next_line_start = 0;
         self.eof = false;
+        self.detect_nul = detect_nul && self.line_terminator != 0;
         self.has_nul = false;
     }
 
     /// Read the next line from the given reader.
     /// Returns `Ok(None)` if the end of the reader is reached.
-    /// Otherwise, returns `Ok(Some((line, line_start, self.has_nul)))`, where `line` is the line read (without the
-    /// `line_terminator`), and `line_start` is the absolute byte offset of the start of the line.
+    /// Otherwise, returns `Ok(Some((line, line_start, has_nul)))`, where `line` is the line read (without the
+    /// `line_terminator`), `line_start` is the absolute byte offset of the start of the line, and
+    /// `has_nul` tells whether a NUL byte has been read, in this line's block or an earlier one.
     pub fn read_line(&mut self, file: &mut File) -> io::Result<Option<(&[u8], u64, bool)>> {
         if self.eof {
             return Ok(None);
@@ -89,19 +95,9 @@ impl LineBuffer {
                 self.scan -= self.beg;
                 self.beg = 0;
             }
-            if self.end == self.buffer.len() {
-                // A single line exceeds the current buffer; grow.
-                self.buffer.resize(self.buffer.len() * 2, 0);
-            }
 
             // Read more data!
-            let n = loop {
-                match file.read(&mut self.buffer[self.end..]) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            };
+            let n = self.fill(file)?;
             if n == 0 {
                 // EOF: Yield the last line, if any.
                 return if self.beg == self.end {
@@ -113,27 +109,21 @@ impl LineBuffer {
                     Ok(Some((line, line_start, self.has_nul)))
                 };
             }
-            if self.line_terminator != 0
-                && !self.has_nul
-                && memchr(0, &self.buffer[self.end..self.end + n]).is_some()
-            {
-                self.has_nul = true;
-            }
-            self.end += n;
         }
     }
 
     /// Read the next run of *complete* lines as a single slice.
     ///
     /// Returns `Ok(None)` at end of input. Otherwise returns `Ok(Some((chunk,
-    /// chunk_start)))`, where `chunk` spans one or more whole lines (each ending
-    /// in the terminator) and `chunk_start` is the absolute byte offset of the
-    /// first byte of the chunk. The only exception is a final line lacking a
-    /// terminator, which is returned on its own as the last chunk.
+    /// chunk_start, has_nul)))`, where `chunk` spans one or more whole lines (each
+    /// ending in the terminator), `chunk_start` is the absolute byte offset of the
+    /// first byte of the chunk, and `has_nul` is as for [`Self::read_line`]. The
+    /// only exception is a final line lacking a terminator, which is returned on
+    /// its own as the last chunk.
     ///
     /// This hands back as much buffered data as ends on a line boundary, so a
     /// caller can scan many lines with one pass instead of line by line.
-    pub fn read_chunk(&mut self, file: &mut File) -> io::Result<Option<(&[u8], u64)>> {
+    pub fn read_chunk(&mut self, file: &mut File) -> io::Result<Option<(&[u8], u64, bool)>> {
         loop {
             // Hand back everything up to and including the last terminator.
             if self.end > self.beg
@@ -145,7 +135,7 @@ impl LineBuffer {
                 self.next_line_start += (lim - beg) as u64;
                 self.beg = lim;
                 self.scan = lim;
-                return Ok(Some((&self.buffer[beg..lim], chunk_start)));
+                return Ok(Some((&self.buffer[beg..lim], chunk_start, self.has_nul)));
             }
 
             // No whole line buffered. At EOF, flush any unterminated remainder.
@@ -158,7 +148,11 @@ impl LineBuffer {
                 self.next_line_start += (self.end - beg) as u64;
                 self.beg = self.end;
                 self.scan = self.end;
-                return Ok(Some((&self.buffer[beg..self.end], chunk_start)));
+                return Ok(Some((
+                    &self.buffer[beg..self.end],
+                    chunk_start,
+                    self.has_nul,
+                )));
             }
 
             // Slide the partial tail to the front to maximize room for reading.
@@ -168,24 +162,33 @@ impl LineBuffer {
                 self.beg = 0;
                 self.scan = 0;
             }
-            if self.end == self.buffer.len() {
-                // A single line is longer than the whole buffer; grow it.
-                self.buffer.resize(self.buffer.len() * 2, 0);
-            }
-
-            let n = loop {
-                match file.read(&mut self.buffer[self.end..]) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            };
-            if n == 0 {
+            if self.fill(file)? == 0 {
                 self.eof = true;
-            } else {
-                self.end += n;
             }
         }
+    }
+
+    /// Append more input after the valid data, growing the buffer if a single
+    /// line fills it. Returns the number of bytes read; 0 means end of input.
+    ///
+    /// All input enters the buffer here, so this is the one place that decides
+    /// whether input is binary because of a NUL, and each byte is looked at once.
+    fn fill(&mut self, file: &mut File) -> io::Result<usize> {
+        if self.end == self.buffer.len() {
+            self.buffer.resize(self.buffer.len() * 2, 0);
+        }
+        let n = loop {
+            match file.read(&mut self.buffer[self.end..]) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        };
+        if self.detect_nul && !self.has_nul {
+            self.has_nul = memchr(0, &self.buffer[self.end..self.end + n]).is_some();
+        }
+        self.end += n;
+        Ok(n)
     }
 }
 
@@ -231,7 +234,7 @@ mod tests {
         let mut lb = LineBuffer::new(term);
         let mut input = temp_input(content);
         let mut out = Vec::new();
-        while let Some((chunk, start)) = lb.read_chunk(&mut input.file).unwrap() {
+        while let Some((chunk, start, _)) = lb.read_chunk(&mut input.file).unwrap() {
             out.push((chunk.to_vec(), start));
         }
         out
