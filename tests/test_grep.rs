@@ -1,17 +1,13 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use rstest::rstest;
 #[cfg(unix)]
 use uutests::util::TerminalSimulation;
 use uutests::util::{TestScenario, UCommand};
 
-static UCMD_INIT: AtomicBool = AtomicBool::new(false);
-
 fn ucmd() -> (TestScenario, UCommand) {
-    if !UCMD_INIT.swap(true, Ordering::Relaxed) {
-        // SAFETY: runs once; other test threads may read env concurrently (not strictly sound).
-        unsafe { std::env::set_var("UUTESTS_BINARY_PATH", env!("CARGO_BIN_EXE_grep")) };
-    }
+    // Register the binary under test before `TestScenario::new` looks it up.
+    // `set_default_tests_binary` is idempotent and thread-safe, unlike setting
+    // `UUTESTS_BINARY_PATH` once behind an atomic flag.
+    uutests::util::set_default_tests_binary("grep");
 
     let scene = TestScenario::new("grep");
     let cmd = scene.cmd(env!("CARGO_BIN_EXE_grep"));
