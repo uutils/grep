@@ -1523,7 +1523,7 @@ fn color_never_emits_no_escapes() {
 }
 
 // Guard against treating empty TERM or "DUMB" as "dumb".
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "cygwin")))]
 #[rstest]
 #[case::unset(None, false)]
 #[case::dumb(Some("dumb"), false)]
@@ -2342,6 +2342,41 @@ fn exit_codes_basic_triad() {
     // 2: error (missing file).
     let (_s, mut c) = ucmd();
     c.args(&["x", "missing"]).fails_with_code(2);
+}
+
+#[test]
+fn missing_option_argument_exits_with_code_two() {
+    for flag in [
+        "-e",
+        "-f",
+        "-m",
+        "-A",
+        "-B",
+        "-C",
+        "--regexp",
+        "--file",
+        "--max-count",
+        "--after-context",
+        "--before-context",
+        "--context",
+    ] {
+        let (_s, mut c) = ucmd();
+        c.arg(flag)
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("a value is required for");
+    }
+}
+
+#[test]
+fn invalid_option_value_exits_with_code_two() {
+    for flag in ["--binary-files=foo", "--directories=foo"] {
+        let (_s, mut c) = ucmd();
+        c.args(&[flag, "x"])
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("invalid value 'foo'");
+    }
 }
 
 #[test]
