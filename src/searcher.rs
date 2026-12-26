@@ -5,7 +5,7 @@
 
 use crate::context_buffer::{ContextBuffer, LineView};
 use crate::line_buffer::LineBuffer;
-use crate::matcher::Matcher;
+use crate::matcher::{Matcher, byte_locale};
 use crate::output::OutputWriter;
 use crate::{BinaryMode, Config, DeviceMode, DirectoryMode};
 use memchr::memmem::Finder;
@@ -26,6 +26,9 @@ pub struct Searcher<'a> {
     any_match: bool,
     had_error: bool,
     binary_notice_enabled: bool,
+    /// In a `C`/`POSIX` locale every byte is a valid character, so an
+    /// invalid-UTF-8 line is not treated as binary input.
+    byte_locale: bool,
 
     // Per-session state
     session_context_buf: ContextBuffer,
@@ -52,6 +55,7 @@ impl<'a> Searcher<'a> {
             matcher,
             any_match: false,
             had_error: false,
+            byte_locale: byte_locale(),
             binary_notice_enabled: config.binary_mode == BinaryMode::Binary
                 && !config.quiet
                 && !config.count
@@ -475,7 +479,11 @@ impl<'a> Searcher<'a> {
                     line
                 };
 
-                if detect_binary && !binary && std::str::from_utf8(line).is_err() {
+                if detect_binary
+                    && !binary
+                    && !self.byte_locale
+                    && std::str::from_utf8(line).is_err()
+                {
                     binary = true;
                 }
 
@@ -584,8 +592,10 @@ impl<'a> Searcher<'a> {
             }
 
             if let Some(positions) = self.session_match_line(line)? {
-                // TODO: GNU grep respects LANG. Here, I'm always checking for valid UTF-8.
+                // Outside a C/POSIX locale, a matching line that is not valid
+                // UTF-8 makes the input binary.
                 if self.config.binary_mode != BinaryMode::WithoutMatch
+                    && !self.byte_locale
                     && !self.session_mark_binary_if(|| std::str::from_utf8(line).is_err())
                 {
                     return Ok(false);

@@ -1736,10 +1736,22 @@ fn binary_detection_via_nul_byte() {
 fn binary_detection_via_invalid_utf8() {
     let (scene, mut c) = ucmd();
     scene.fixtures.write_bytes("b", b"a\x9db\n");
-    c.args(&["a", "b"])
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["a", "b"])
         .succeeds()
         .no_stdout()
         .stderr_contains("binary file matches");
+}
+
+#[test]
+fn invalid_utf8_is_text_in_c_locale() {
+    // In the C locale every byte is a character, so invalid UTF-8 is not binary.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write_bytes("b", b"a\x9db\n");
+    c.args(&["a", "b"])
+        .succeeds()
+        .stdout_is_bytes(b"a\x9db\n")
+        .no_stderr();
 }
 
 #[test]
@@ -2823,6 +2835,34 @@ fn byte_locales_match_single_bytes() {
     // `-w` looks at the byte after the match: \xc3 is not a word character in C.
     let (_s, mut c) = ucmd();
     c.env("LC_ALL", "C")
+        .args(&["-c", "-w", "caf"])
+        .pipe_in("caf\u{e9}\n")
+        .succeeds()
+        .stdout_only("1\n");
+
+    // With no locale variable set, POSIX puts us in the C locale as well.
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "")
+        .env("LC_CTYPE", "")
+        .env("LANG", "")
+        .args(&["-o", "caf."])
+        .pipe_in("caf\u{e9}\n")
+        .succeeds()
+        .stdout_only_bytes(&b"caf\xc3\n"[..]);
+
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "")
+        .env("LC_CTYPE", "")
+        .env("LANG", "")
+        .args(&["-a", "-o", r"caf\b"])
+        .pipe_in("caf\u{e9}\n")
+        .succeeds()
+        .stdout_only("caf\n");
+
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "")
+        .env("LC_CTYPE", "")
+        .env("LANG", "")
         .args(&["-c", "-w", "caf"])
         .pipe_in("caf\u{e9}\n")
         .succeeds()
