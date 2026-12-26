@@ -15,9 +15,50 @@ const BUF_SIZE: usize = 128 * 1024;
 #[cfg(target_pointer_width = "32")]
 const BUF_SIZE: usize = 16 * 1024;
 
+/// Wraps the raw stdout handle and remembers the first write failure, so the
+/// searcher can tell an output error apart from an input read error.
+struct ErrorTrackingWriter<W> {
+    inner: W,
+    error: Option<String>,
+}
+
+impl<W: Write> ErrorTrackingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, error: None }
+    }
+
+    fn record(&mut self, err: &io::Error) {
+        if self.error.is_none() {
+            self.error = Some(strip_errno(err));
+        }
+    }
+}
+
+impl<W: Write> Write for ErrorTrackingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.inner.write(buf) {
+            Ok(written) => Ok(written),
+            Err(err) => {
+                self.record(&err);
+                Err(err)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.record(&err);
+                Err(err)
+            }
+        }
+    }
+}
+
 pub struct OutputWriter<'a> {
     config: &'a Config<'a>,
-    out: BufWriter<StdoutLock<'static>>,
+    out: BufWriter<ErrorTrackingWriter<StdoutLock<'static>>>,
     line_number_width: usize,
 }
 
@@ -25,9 +66,19 @@ impl<'a> OutputWriter<'a> {
     pub fn new(config: &'a Config<'a>) -> Self {
         Self {
             config,
-            out: BufWriter::with_capacity(BUF_SIZE, io::stdout().lock()),
+            out: BufWriter::with_capacity(BUF_SIZE, ErrorTrackingWriter::new(io::stdout().lock())),
             line_number_width: 0,
         }
+    }
+
+    /// Take the first error recorded while writing to stdout.
+    pub fn take_write_error(&mut self) -> Option<String> {
+        self.out.get_mut().error.take()
+    }
+
+    /// Report a failed write to stdout in GNU grep's format.
+    pub fn report_write_error(&self, message: &str) {
+        let _ = writeln!(io::stderr(), "grep: write error: {message}");
     }
 
     /// Returns true if line numbers or byte offsets will be padded with
