@@ -506,7 +506,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     }
 
     let writer = OutputWriter::new(&config);
-    let mut searcher = Searcher::new(&config, matcher, writer);
+    let mut searcher = Searcher::new(&config, &matcher, writer);
     let mut lb = LineBuffer::new(if config.null_data { b'\0' } else { b'\n' });
 
     if file_args.is_empty() {

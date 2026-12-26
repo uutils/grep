@@ -94,15 +94,28 @@ impl<'a> Matcher<'a> {
         io::Error::other(match_error_message(err, self.config.regex_mode))
     }
 
-    /// Decide whether `line` matches and return the positions to highlight.
-    pub fn match_line(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
-        let mut any_seen = false;
-        let mut any_selected = false;
-        let mut positions = Vec::new();
+    /// Decide whether `line` matches and return the matches to highlight.
+    pub fn match_line<'s>(&'s self, line: &'s [u8]) -> io::Result<Option<LineMatches<'s>>> {
         let mut iter = MatchIter::new(&self.patterns, line, self.byte_locale)
             .map_err(|e| self.to_io_error(e))?;
+        // Zero-length matches can select a line even though there is no span to output.
+        let first = self.next_selected(&mut iter, line)?;
+        if first.is_some() == self.config.invert_match {
+            return Ok(None);
+        }
+        Ok(Some(LineMatches {
+            first,
+            rest: first.map(|_| (self, iter, line)),
+        }))
+    }
+
+    /// The next match that `-x` and `-w` let through.
+    fn next_selected(
+        &self,
+        iter: &mut MatchIter<'_>,
+        line: &[u8],
+    ) -> io::Result<Option<(usize, usize)>> {
         while let Some((start, end)) = iter.next_match().map_err(|e| self.to_io_error(e))? {
-            any_seen = true;
             // Drop matches that don't span the whole line if `-x` was requested.
             if self.config.line_regexp && !(start == 0 && end == line.len()) {
                 continue;
@@ -111,40 +124,23 @@ impl<'a> Matcher<'a> {
             if self.config.word_regexp && !self.is_word_match(line, start, end) {
                 continue;
             }
-            any_selected = true;
-            // Drop zero-length matches from the output.
-            if start != end {
-                positions.push((start, end));
-            }
+            return Ok(Some((start, end)));
         }
-
-        let raw_matched = if self.config.line_regexp || self.config.word_regexp {
-            // -w / -x are authoritative once matches are filtered. Zero-length
-            // matches can select a line even though there is no span to output.
-            any_selected
-        } else {
-            any_seen
-        };
-
-        if raw_matched != self.config.invert_match {
-            Ok(Some(positions))
-        } else {
-            Ok(None)
-        }
+        Ok(None)
     }
 
     /// Cheap match check that doesn't enumerate positions.
-    pub fn is_match(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
+    pub fn is_match<'s>(&'s self, line: &'s [u8]) -> io::Result<Option<LineMatches<'s>>> {
         // `-w` / `-x` need positions to filter, so we fall back to `match_line`.
         if self.config.line_regexp || self.config.word_regexp {
             self.match_line(line)
         } else {
             for p in &self.patterns {
                 if p.is_match(line).map_err(|e| self.to_io_error(e))? {
-                    return Ok((!self.config.invert_match).then(Vec::new));
+                    return Ok((!self.config.invert_match).then(LineMatches::default));
                 }
             }
-            Ok(self.config.invert_match.then(Vec::new))
+            Ok(self.config.invert_match.then(LineMatches::default))
         }
     }
 
@@ -185,6 +181,22 @@ fn regex_encoding(byte_locale: bool) -> OnigEncoding {
         &raw mut OnigEncodingASCII
     } else {
         &raw mut OnigEncodingUTF8
+    }
+}
+
+/// The matches of a selected line, found as they are asked for.
+#[derive(Default)]
+pub struct LineMatches<'a> {
+    first: Option<(usize, usize)>,
+    rest: Option<(&'a Matcher<'a>, MatchIter<'a>, &'a [u8])>,
+}
+
+impl LineMatches<'_> {
+    pub fn next_match(&mut self) -> io::Result<Option<(usize, usize)>> {
+        match (self.first.take(), &mut self.rest) {
+            (None, Some((matcher, iter, line))) => matcher.next_selected(iter, line),
+            (first, _) => Ok(first),
+        }
     }
 }
 

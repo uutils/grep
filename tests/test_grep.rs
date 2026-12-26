@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_os = "linux")]
+use rlimit::Resource;
 use rstest::rstest;
 #[cfg(unix)]
 use uutests::util::TerminalSimulation;
@@ -2971,4 +2973,23 @@ fn null_data_anchors_are_record_anchors() {
 
     let (_s, mut c) = ucmd();
     c.args(&["-z", "-P", "[abc$"]).fails_with_code(2);
+}
+
+// The matches of a line are printed as they are found, not collected first.
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case("-o")]
+#[case("--color=always")]
+fn many_matches_on_one_line_with_limited_memory(#[case] option: &str) {
+    const MATCHES: usize = 8 * 1024 * 1024;
+    let (_s, mut c) = ucmd();
+    let result = c
+        .args(&[option, "a"])
+        .limit(Resource::AS, 128 * 1024 * 1024, 128 * 1024 * 1024)
+        .pipe_in("a".repeat(MATCHES))
+        .succeeds();
+    assert_eq!(
+        result.stdout().iter().filter(|&&b| b == b'a').count(),
+        MATCHES
+    );
 }

@@ -5,7 +5,7 @@
 
 use crate::context_buffer::{ContextBuffer, LineView};
 use crate::line_buffer::LineBuffer;
-use crate::matcher::Matcher;
+use crate::matcher::{LineMatches, Matcher};
 use crate::output::OutputWriter;
 use crate::{BinaryMode, Config, DeviceMode, DirectoryMode};
 use memchr::memmem::Finder;
@@ -22,7 +22,7 @@ use walkdir::WalkDir;
 pub struct Searcher<'a> {
     config: &'a Config<'a>,
     writer: OutputWriter<'a>,
-    matcher: Matcher<'a>,
+    matcher: &'a Matcher<'a>,
     any_match: bool,
     had_error: bool,
     binary_notice_enabled: bool,
@@ -45,7 +45,7 @@ fn padded_width(size: u64) -> usize {
 }
 
 impl<'a> Searcher<'a> {
-    pub fn new(config: &'a Config<'a>, matcher: Matcher<'a>, writer: OutputWriter<'a>) -> Self {
+    pub fn new(config: &'a Config<'a>, matcher: &'a Matcher<'a>, writer: OutputWriter<'a>) -> Self {
         Self {
             config,
             writer,
@@ -494,12 +494,12 @@ impl<'a> Searcher<'a> {
                     0
                 };
                 self.writer.write_line(
-                    &LineView {
+                    &mut LineView {
                         line,
                         line_number,
                         byte_offset: chunk_off + line_beg as u64,
                         is_match: true,
-                        match_positions: &[],
+                        match_positions: LineMatches::default(),
                     },
                     path,
                 )?;
@@ -594,7 +594,7 @@ impl<'a> Searcher<'a> {
                 self.session_last_match_end = after_line;
 
                 // Print the match and context, and update session state accordingly.
-                if !self.session_handle_match(path, line_number, line_start, line, &positions)? {
+                if !self.session_handle_match(path, line_number, line_start, line, positions)? {
                     return Ok(true);
                 }
 
@@ -638,7 +638,10 @@ impl<'a> Searcher<'a> {
         self.config.binary_mode != BinaryMode::WithoutMatch
     }
 
-    fn session_match_line(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
+    fn session_match_line<'s>(&self, line: &'s [u8]) -> io::Result<Option<LineMatches<'s>>>
+    where
+        'a: 's,
+    {
         if !self.session_can_match() {
             Ok(None)
         } else if self.session_needs_match_positions() {
@@ -655,7 +658,7 @@ impl<'a> Searcher<'a> {
         line_number: u64,
         byte_offset: u64,
         line: &[u8],
-        positions: &[(usize, usize)],
+        positions: LineMatches<'_>,
     ) -> io::Result<bool> {
         self.session_match_count += 1;
 
@@ -673,7 +676,7 @@ impl<'a> Searcher<'a> {
         if !self.session_suppress_normal_output() {
             self.session_write_match_with_context(
                 path,
-                &LineView {
+                &mut LineView {
                     line,
                     line_number,
                     byte_offset,
@@ -697,12 +700,12 @@ impl<'a> Searcher<'a> {
         if self.session_after_remaining > 0 {
             if !self.session_suppress_normal_output() {
                 self.writer.write_line(
-                    &LineView {
+                    &mut LineView {
                         line,
                         line_number,
                         byte_offset,
                         is_match: false,
-                        match_positions: &[],
+                        match_positions: LineMatches::default(),
                     },
                     path,
                 )?;
@@ -722,7 +725,7 @@ impl<'a> Searcher<'a> {
     fn session_write_match_with_context(
         &mut self,
         path: &Path,
-        view: &LineView<'_>,
+        view: &mut LineView<'_>,
     ) -> io::Result<()> {
         let last_printed_line = self.session_last_printed_line;
         let mut context = self.session_context_buf.drain_iter().peekable();
@@ -749,7 +752,7 @@ impl<'a> Searcher<'a> {
         }
 
         for ctx in context {
-            self.writer.write_line(&ctx.view(), path)?;
+            self.writer.write_line(&mut ctx.view(), path)?;
             self.session_last_printed_line = ctx.line_number;
         }
 
