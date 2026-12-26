@@ -61,6 +61,36 @@ fn bre_gnu_extensions(#[case] pattern: &str, #[case] input: &str, #[case] expect
         .stdout_only(expected);
 }
 
+#[test]
+fn bre_anchors_are_literal_away_from_the_edges() {
+    // GNU grep treats `^` as an anchor only at the start of a BRE expression
+    // and `$` only at its end; elsewhere they are ordinary characters.
+    let (_s, mut c) = ucmd();
+    c.args(&["a$b"])
+        .pipe_in("a$b\nab\n")
+        .succeeds()
+        .stdout_only("a$b\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["x^2"])
+        .pipe_in("x^2\nx2\n")
+        .succeeds()
+        .stdout_only("x^2\n");
+
+    // Anchors at the edges of a group or alternative still anchor.
+    let (_s, mut c) = ucmd();
+    c.args(&[r"\(^a$\)"])
+        .pipe_in("a\nxa\naa\n")
+        .succeeds()
+        .stdout_only("a\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&[r"a\|^b"])
+        .pipe_in("a\nb\nx b\n")
+        .succeeds()
+        .stdout_only("a\nb\n");
+}
+
 #[rstest]
 #[case::basic(&[r"\`c\|r\'"])]
 #[case::extended(&["-E", r"\`c|r\'"])]
