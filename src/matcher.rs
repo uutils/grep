@@ -37,6 +37,16 @@ fn match_error_message(err: MatchError, mode: RegexMode) -> String {
     }
 }
 
+/// The pattern matches found on one line, before `-v` is applied.
+struct LineMatches {
+    /// Whether any pattern matches.
+    any_seen: bool,
+    /// Whether any of those matches passes `-w` / `-x`.
+    any_selected: bool,
+    /// Spans of the non-empty matches that pass.
+    positions: Vec<(usize, usize)>,
+}
+
 pub struct Matcher<'a> {
     config: &'a Config<'a>,
     byte_locale: bool,
@@ -94,8 +104,8 @@ impl<'a> Matcher<'a> {
         io::Error::other(match_error_message(err, self.config.regex_mode))
     }
 
-    /// Decide whether `line` matches and return the positions to highlight.
-    pub fn match_line(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
+    /// Collect the pattern matches on `line`, ignoring `-v`.
+    fn collect_pattern_positions(&self, line: &[u8]) -> io::Result<LineMatches> {
         let mut any_seen = false;
         let mut any_selected = false;
         let mut positions = Vec::new();
@@ -117,6 +127,20 @@ impl<'a> Matcher<'a> {
                 positions.push((start, end));
             }
         }
+        Ok(LineMatches {
+            any_seen,
+            any_selected,
+            positions,
+        })
+    }
+
+    /// Decide whether `line` matches and return the positions to highlight.
+    pub fn match_line(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
+        let LineMatches {
+            any_seen,
+            any_selected,
+            positions,
+        } = self.collect_pattern_positions(line)?;
 
         let raw_matched = if self.config.line_regexp || self.config.word_regexp {
             // -w / -x are authoritative once matches are filtered. Zero-length
@@ -131,6 +155,14 @@ impl<'a> Matcher<'a> {
         } else {
             Ok(None)
         }
+    }
+
+    /// Pattern match spans on `line`, ignoring `-v`.
+    ///
+    /// Used to print `-o` matches that land on context lines around an
+    /// inverted match.
+    pub fn pattern_match_positions(&self, line: &[u8]) -> io::Result<Vec<(usize, usize)>> {
+        Ok(self.collect_pattern_positions(line)?.positions)
     }
 
     /// Cheap match check that doesn't enumerate positions.
