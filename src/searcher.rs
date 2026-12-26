@@ -386,7 +386,7 @@ impl<'a> Searcher<'a> {
                 count += 1;
                 matched = true;
                 // Each line counts once: resume past this line's terminator.
-                p = line_end + 1;
+                p = resume_after_line(chunk, line_end);
                 self.session_last_match_end = chunk_off + p as u64;
                 // Stop as soon as the limit is reached: reading on would block
                 // on input that stays open, such as a pipe from `tail -f`.
@@ -505,7 +505,7 @@ impl<'a> Searcher<'a> {
                 )?;
                 count += 1;
                 matched = true;
-                p = line_end + 1;
+                p = resume_after_line(chunk, line_end);
                 self.session_last_match_end = chunk_off + p as u64;
                 if max.is_some_and(|mx| count >= mx) {
                     reached_max = true;
@@ -556,7 +556,7 @@ impl<'a> Searcher<'a> {
         let mut read_error = None;
 
         loop {
-            let (line, line_start) = match lb.read_line(reader) {
+            let (line, line_start, terminated) = match lb.read_line(reader) {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(err) => {
@@ -565,9 +565,9 @@ impl<'a> Searcher<'a> {
                 }
             };
             line_number += 1;
-            // Offset of the next line. A final line without a terminator makes
-            // this one byte past the input, which reads the same as its end.
-            let after_line = line_start + line.len() as u64 + 1;
+            // Offset of the next line, which is the end of this one when a final
+            // line has no terminator.
+            let after_line = line_start + line.len() as u64 + u64::from(terminated);
 
             // Handle `-U, --binary` On Windows.
             #[cfg(windows)]
@@ -837,6 +837,14 @@ fn leftmost_match(finders: &[Finder<'static>], hay: &[u8]) -> Option<usize> {
 /// Count line terminators in `bytes`.
 fn count_terminators(bytes: &[u8]) -> u64 {
     memchr_iter(b'\n', bytes).count() as u64
+}
+
+/// Index in `buf` at which to resume scanning after the line ending at
+/// `line_end`: one byte past its terminator, or the end of `buf` for a final
+/// line that lacks one at EOF. Clamping to `buf.len()` also keeps a rewind
+/// offset from pointing past EOF.
+fn resume_after_line(buf: &[u8], line_end: usize) -> usize {
+    (line_end + 1).min(buf.len())
 }
 
 /// Byte range `[start, end)` of the line containing `pos` in `buf`, excluding
