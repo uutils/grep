@@ -58,8 +58,26 @@ impl<'a> Matcher<'a> {
         let byte_locale = locale.is_some_and(|value| value == "C" || value == "POSIX");
         let encoding = regex_encoding(byte_locale);
         let mut patterns = Vec::with_capacity(config.patterns.len());
-        for raw in config.patterns {
-            patterns.push(CompiledPattern::compile(raw, config, encoding)?);
+        for (index, raw) in config.patterns.iter().enumerate() {
+            match CompiledPattern::compile(raw, config, encoding) {
+                Ok(pattern) => patterns.push(pattern),
+                Err(message) => {
+                    let message = if let Some(origin) = config
+                        .pattern_origins
+                        .get(index)
+                        .and_then(|origin| origin.as_ref())
+                    {
+                        format!(
+                            "{}:{}: {message}",
+                            origin.file.to_string_lossy(),
+                            origin.line
+                        )
+                    } else {
+                        message
+                    };
+                    return Err(USimpleError::new(2, message));
+                }
+            }
         }
 
         // If we can reduce the whole pattern set to literal needles, keep a
@@ -353,7 +371,7 @@ struct CompiledPattern {
 }
 
 impl CompiledPattern {
-    fn compile(pattern: &str, config: &Config, encoding: OnigEncoding) -> UResult<Self> {
+    fn compile(pattern: &str, config: &Config, encoding: OnigEncoding) -> Result<Self, String> {
         let mut syntax = *match config.regex_mode {
             RegexMode::Fixed => Syntax::asis(),
             RegexMode::Basic => Syntax::grep(),
@@ -378,17 +396,11 @@ impl CompiledPattern {
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
             && has_confusing_bracket(pattern.as_bytes())
         {
-            return Err(USimpleError::new(
-                2,
-                "character class syntax is [[:space:]], not [:space:]".to_string(),
-            ));
+            return Err("character class syntax is [[:space:]], not [:space:]".to_string());
         }
 
         if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern.as_bytes()) {
-            return Err(USimpleError::new(
-                2,
-                "Invalid content of \\{\\}".to_string(),
-            ));
+            return Err("Invalid content of \\{\\}".to_string());
         }
 
         let mut normalized_pattern = None;
@@ -445,16 +457,15 @@ impl CompiledPattern {
             syntax: &Syntax,
             options: RegexOptions,
             encoding: OnigEncoding,
-        ) -> UResult<OnigRegex> {
+        ) -> Result<OnigRegex, String> {
             OnigRegex::compile(pattern, syntax, options, encoding).map_err(|err| {
                 // A reversed range like `[b-a]` is ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS.
                 // GNU grep reports it simply as "Invalid range end" (no pattern
                 // echoed), so translate this code to match its diagnostic.
-                let message = match err.code {
+                match err.code {
                     ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => "Invalid range end".to_string(),
                     _ => format!("invalid pattern \"{pattern}\": {}", err.message),
-                };
-                USimpleError::new(2, message)
+                }
             })
         }
 

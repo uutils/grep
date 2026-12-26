@@ -106,6 +106,14 @@ pub struct GlobSet {
     patterns: Vec<(bool, glob::Pattern)>,
 }
 
+/// Where a pattern came from, so compile errors for `-f FILE` patterns can
+/// name the file and 1-based line like GNU grep does.
+#[derive(Clone, Copy)]
+pub struct PatternOrigin<'a> {
+    pub file: &'a OsStr,
+    pub line: usize,
+}
+
 #[doc(hidden)]
 pub struct Config<'a> {
     // Searcher
@@ -125,6 +133,7 @@ pub struct Config<'a> {
 
     // Matcher
     pub patterns: &'a [&'a str],
+    pub pattern_origins: &'a [Option<PatternOrigin<'a>>],
     pub regex_mode: RegexMode,
     pub ignore_case: bool,
     pub invert_match: bool,
@@ -193,9 +202,9 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let basic_regexp = matches.get_flag("basic_regexp");
     let perl_regexp = matches.get_flag("perl_regexp");
     let regexp = matches.get_many::<String>("regexp").unwrap_or_default();
-    let file_pattern = matches
+    let file_pattern: Vec<_> = matches
         .get_many::<OsString>("file_pattern")
-        .unwrap_or_default();
+        .map_or_else(Vec::new, |values| values.collect());
     let ignore_case = matches.get_flag("ignore_case");
     let word_regexp = matches.get_flag("word_regexp");
     let line_regexp = matches.get_flag("line_regexp");
@@ -258,7 +267,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     }
 
     // With -e/-f given, ALL positionals are files.
-    let has_explicit_patterns = regexp.len() != 0 || file_pattern.len() != 0;
+    let has_explicit_patterns = regexp.len() != 0 || !file_pattern.is_empty();
     let (positional_pattern, file_args) = if has_explicit_patterns {
         (None, &patterns_or_files[..])
     } else {
@@ -271,21 +280,27 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // given (`-e` / `-f`). An empty `-f` file is legitimate and simply matches nothing.
     let mut pattern_strings = Vec::new();
     let mut patterns = Vec::new();
+    let mut pattern_origins = Vec::new();
     {
         for expr in regexp {
             for line in expr.split('\n') {
                 patterns.push(line);
+                pattern_origins.push(None);
             }
         }
 
-        for path in file_pattern {
-            pattern_strings.push(read_pattern_file(path)?);
+        for path in &file_pattern {
+            pattern_strings.push(read_pattern_file(path.as_os_str())?);
         }
-        for contents in &pattern_strings {
+        for (path, contents) in file_pattern.iter().zip(&pattern_strings) {
             if !contents.is_empty() {
                 let body = contents.strip_suffix('\n').unwrap_or(contents);
-                for line in body.split('\n') {
+                for (index, line) in body.split('\n').enumerate() {
                     patterns.push(line);
+                    pattern_origins.push(Some(PatternOrigin {
+                        file: path.as_os_str(),
+                        line: index + 1,
+                    }));
                 }
             }
         }
@@ -296,6 +311,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                 .ok_or_else(|| USimpleError::new(2, "pattern must be valid UTF-8".to_string()))?;
             for line in pat.split('\n') {
                 patterns.push(line);
+                pattern_origins.push(None);
             }
         }
     }
@@ -307,10 +323,20 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     }
 
     // GNU grep drops exact duplicate patterns before choosing the matcher,
-    // so `-P -e foo -e foo` is still a single pattern.
+    // so `-P -e foo -e foo` is still a single pattern. Keep the origin of the
+    // first occurrence so a compile error names the line that introduced it.
     {
         let mut seen = HashSet::new();
-        patterns.retain(|pattern| seen.insert(*pattern));
+        let mut kept_patterns = Vec::with_capacity(patterns.len());
+        let mut kept_origins = Vec::with_capacity(pattern_origins.len());
+        for (pattern, origin) in patterns.into_iter().zip(pattern_origins) {
+            if seen.insert(pattern) {
+                kept_patterns.push(pattern);
+                kept_origins.push(origin);
+            }
+        }
+        patterns = kept_patterns;
+        pattern_origins = kept_origins;
     }
 
     // GNU grep's PCRE backend (-P) supports only a single pattern.
@@ -463,6 +489,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 
         // Matcher
         patterns: &patterns,
+        pattern_origins: &pattern_origins,
         regex_mode,
         ignore_case,
         invert_match,
