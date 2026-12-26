@@ -5,7 +5,7 @@
 
 use crate::context_buffer::{ContextBuffer, LineView};
 use crate::line_buffer::LineBuffer;
-use crate::matcher::Matcher;
+use crate::matcher::{Matcher, ctype_locale};
 use crate::output::OutputWriter;
 use crate::{BinaryMode, Config, DeviceMode, DirectoryMode};
 use memchr::memmem::Finder;
@@ -33,6 +33,14 @@ pub struct Searcher<'a> {
     session_after_remaining: usize,
     session_last_printed_line: u64, // 0 = nothing yet
     session_binary_detected: bool,
+    /// A selected line was withheld because it is not valid UTF-8. Unlike a
+    /// NUL byte this does not stop the output; it only makes the binary
+    /// notice appear once the file is done.
+    session_encoding_error: bool,
+    /// The locale uses UTF-8, so an invalid-UTF-8 selected line is withheld
+    /// while the search goes on. In a unibyte locale such a line instead marks
+    /// the file binary and stops the output, as a NUL byte does.
+    withhold_encoding_errors: bool,
     /// Byte offset, relative to where this session started reading, just past
     /// the terminator of the last selected line. Used to rewind standard input
     /// when `-m` stops the search early.
@@ -63,6 +71,8 @@ impl<'a> Searcher<'a> {
             session_after_remaining: 0,
             session_last_printed_line: 0,
             session_binary_detected: false,
+            session_encoding_error: false,
+            withhold_encoding_errors: locale_is_utf8(),
             session_last_match_end: 0,
         }
     }
@@ -301,6 +311,23 @@ impl<'a> Searcher<'a> {
         self.binary_notice_enabled && self.session_binary_detected && self.session_any_match()
     }
 
+    /// Checks encoding validity for a matching line. In a unibyte locale, an encoding
+    /// error marks the input binary and may stop search. In a UTF-8 locale, it withholds
+    /// the line without stopping search. Returns `false` if search should terminate.
+    fn session_check_encoding(&mut self, line: &[u8], withhold: &mut bool) -> bool {
+        if std::str::from_utf8(line).is_err() {
+            if self.withhold_encoding_errors {
+                *withhold =
+                    self.config.binary_mode == BinaryMode::Binary && !self.session_binary_detected;
+            } else if self.config.binary_mode != BinaryMode::WithoutMatch
+                && !self.session_mark_binary_if(|| true)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether the current configuration can use the buffer-at-a-time fast
     /// path. It applies only to pure-literal patterns and the simpler output
     /// modes — anything needing match positions, context, inversion, or special
@@ -439,6 +466,8 @@ impl<'a> Searcher<'a> {
         let mut count: u64 = 0;
         let mut matched = false;
         let mut binary = false;
+        // A matching line was withheld for not being valid UTF-8.
+        let mut encoding_error = false;
         // Number of terminators in all previously consumed chunks (for `-n`).
         let mut base_lines: u64 = 0;
 
@@ -458,8 +487,7 @@ impl<'a> Searcher<'a> {
                 };
                 let (line_beg, line_end) = line_bounds(chunk, p + rel);
 
-                // A NUL anywhere up to this line marks the file binary, as does
-                // an invalid-UTF-8 matching line.
+                // A NUL anywhere up to this line marks the file binary.
                 if detect_binary && !binary {
                     if memchr(0, &chunk[nul_scanned..line_end]).is_some() {
                         binary = true;
@@ -475,7 +503,9 @@ impl<'a> Searcher<'a> {
                     line
                 };
 
-                if detect_binary && !binary && std::str::from_utf8(line).is_err() {
+                let encoding_error_line =
+                    detect_binary && !binary && std::str::from_utf8(line).is_err();
+                if encoding_error_line && !self.withhold_encoding_errors {
                     binary = true;
                 }
 
@@ -486,23 +516,29 @@ impl<'a> Searcher<'a> {
                     break 'outer;
                 }
 
-                let line_number = if want_lineno {
-                    nl_before += count_terminators(&chunk[nl_cursor..line_beg]);
-                    nl_cursor = line_beg;
-                    base_lines + nl_before + 1
+                // An invalid-UTF-8 matching line is withheld, but the search
+                // goes on and the notice is emitted once at the end.
+                if encoding_error_line {
+                    encoding_error = true;
                 } else {
-                    0
-                };
-                self.writer.write_line(
-                    &LineView {
-                        line,
-                        line_number,
-                        byte_offset: chunk_off + line_beg as u64,
-                        is_match: true,
-                        match_positions: &[],
-                    },
-                    path,
-                )?;
+                    let line_number = if want_lineno {
+                        nl_before += count_terminators(&chunk[nl_cursor..line_beg]);
+                        nl_cursor = line_beg;
+                        base_lines + nl_before + 1
+                    } else {
+                        0
+                    };
+                    self.writer.write_line(
+                        &LineView {
+                            line,
+                            line_number,
+                            byte_offset: chunk_off + line_beg as u64,
+                            is_match: true,
+                            match_positions: &[],
+                        },
+                        path,
+                    )?;
+                }
                 count += 1;
                 matched = true;
                 p = line_end + 1;
@@ -527,7 +563,7 @@ impl<'a> Searcher<'a> {
 
         self.session_match_count = count;
 
-        if binary && notice_enabled && matched {
+        if (binary || encoding_error) && notice_enabled && matched {
             self.writer.report_binary_match(path);
         }
         Ok(matched)
@@ -549,6 +585,7 @@ impl<'a> Searcher<'a> {
         self.session_after_remaining = 0;
         self.session_last_printed_line = 0;
         self.session_binary_detected = false;
+        self.session_encoding_error = false;
         self.session_last_match_end = 0;
         lb.reset();
 
@@ -584,17 +621,23 @@ impl<'a> Searcher<'a> {
             }
 
             if let Some(positions) = self.session_match_line(line)? {
-                // TODO: GNU grep respects LANG. Here, I'm always checking for valid UTF-8.
-                if self.config.binary_mode != BinaryMode::WithoutMatch
-                    && !self.session_mark_binary_if(|| std::str::from_utf8(line).is_err())
-                {
+                let mut withhold = false;
+                if !self.session_check_encoding(line, &mut withhold) {
                     return Ok(false);
                 }
+                self.session_encoding_error |= withhold;
 
                 self.session_last_match_end = after_line;
 
                 // Print the match and context, and update session state accordingly.
-                if !self.session_handle_match(path, line_number, line_start, line, &positions)? {
+                if !self.session_handle_match(
+                    path,
+                    line_number,
+                    line_start,
+                    line,
+                    &positions,
+                    withhold,
+                )? {
                     return Ok(true);
                 }
 
@@ -656,6 +699,7 @@ impl<'a> Searcher<'a> {
         byte_offset: u64,
         line: &[u8],
         positions: &[(usize, usize)],
+        withhold: bool,
     ) -> io::Result<bool> {
         self.session_match_count += 1;
 
@@ -680,10 +724,13 @@ impl<'a> Searcher<'a> {
                     is_match: true,
                     match_positions: positions,
                 },
+                withhold,
             )?;
         }
 
-        self.session_after_remaining = self.config.after_context;
+        if !withhold {
+            self.session_after_remaining = self.config.after_context;
+        }
         Ok(true)
     }
 
@@ -719,10 +766,13 @@ impl<'a> Searcher<'a> {
         Ok(())
     }
 
+    /// Write `view` preceded by its pending before-context. With `withhold`
+    /// only the context is written, not the line itself.
     fn session_write_match_with_context(
         &mut self,
         path: &Path,
         view: &LineView<'_>,
+        withhold: bool,
     ) -> io::Result<()> {
         let last_printed_line = self.session_last_printed_line;
         let mut context = self.session_context_buf.drain_iter().peekable();
@@ -753,6 +803,9 @@ impl<'a> Searcher<'a> {
             self.session_last_printed_line = ctx.line_number;
         }
 
+        if withhold {
+            return Ok(());
+        }
         self.writer.write_line(view, path)?;
         self.session_last_printed_line = view.line_number;
         Ok(())
@@ -770,7 +823,9 @@ impl<'a> Searcher<'a> {
             if self.config.files_without_match && !self.session_any_match() {
                 self.writer.write_filename(path)?;
             }
-            if self.session_should_emit_binary_notice() {
+            if self.session_should_emit_binary_notice()
+                || (self.binary_notice_enabled && self.session_encoding_error)
+            {
                 self.writer.report_binary_match(path);
             }
         }
@@ -846,4 +901,13 @@ fn line_bounds(buf: &[u8], pos: usize) -> (usize, usize) {
     let start = memrchr(b'\n', &buf[..pos]).map_or(0, |i| i + 1);
     let end = memchr(b'\n', &buf[pos..]).map_or(buf.len(), |i| pos + i);
     (start, end)
+}
+
+/// Whether the character encoding of the locale is UTF-8. With no locale set it
+/// is "C", which is unibyte.
+fn locale_is_utf8() -> bool {
+    ctype_locale().is_some_and(|value| {
+        let value = value.to_string_lossy().to_ascii_lowercase();
+        value.contains("utf-8") || value.contains("utf8")
+    })
 }
