@@ -1614,6 +1614,59 @@ fn group_separator_behavior() {
         .pipe_in(input)
         .succeeds()
         .stdout_only("M\n***\nM\n");
+
+    // A group in a later file never continues one from an earlier file.
+    let (scene, _) = ucmd();
+    scene.fixtures.write("first", "hit\nno\nno\nhit\n");
+    scene.fixtures.write("second", "hit\n");
+    scene.fixtures.write("leading", "no\nhit\n");
+    scene.fixtures.write("miss", "no\n");
+    scene.fixtures.write_bytes("binary", b"hit\0\n");
+
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.args(&["-n", "-C", "0", "hit", "first", "second"])
+        .succeeds()
+        .stdout_only("first:1:hit\n--\nfirst:4:hit\n--\nsecond:1:hit\n");
+
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.args(&["-n", "-C", "1", "hit", "first", "leading"])
+        .succeeds()
+        .stdout_only(
+            "first:1:hit\nfirst-2-no\nfirst-3-no\nfirst:4:hit\n--\nleading-1-no\nleading:2:hit\n",
+        );
+
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.args(&["-n", "-C", "0", "hit", "first", "miss", "second"])
+        .succeeds()
+        .stdout_only("first:1:hit\n--\nfirst:4:hit\n--\nsecond:1:hit\n");
+
+    // The match in "binary" is selected even though it is not printed.
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.args(&["-n", "-C", "0", "hit", "binary", "second"])
+        .succeeds()
+        .stdout_is("--\nsecond:1:hit\n")
+        .stderr_contains("binary file matches");
+
+    // Both separator options apply across files.
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.args(&["--no-group-separator", "-C", "0", "hit", "first", "second"])
+        .succeeds()
+        .stdout_only("first:hit\nfirst:hit\nsecond:hit\n");
+
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.args(&["--group-separator=***", "-C", "0", "hit", "first", "second"])
+        .succeeds()
+        .stdout_only("first:hit\n***\nfirst:hit\n***\nsecond:hit\n");
+
+    // So does the default one for files found with -r in two directories.
+    scene.fixtures.mkdir("dir1");
+    scene.fixtures.mkdir("dir2");
+    scene.fixtures.write("dir1/one", "hit\n");
+    scene.fixtures.write("dir2/two", "hit\n");
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.args(&["-r", "-h", "-C", "0", "hit", "dir1", "dir2"])
+        .succeeds()
+        .stdout_only("hit\n--\nhit\n");
 }
 
 #[test]
