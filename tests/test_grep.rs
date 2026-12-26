@@ -3032,6 +3032,44 @@ fn diagnostics_follow_earlier_output() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn write_errors_use_gnu_message_and_exit_two() {
+    use std::fs::{File, OpenOptions};
+    use std::process::{Command, Stdio};
+    let (scene, _) = ucmd();
+    scene.fixtures.write("in", &"12345\n".repeat(50_000));
+
+    let run = |args: &[&str], with_stdin: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_grep"));
+        cmd.args(args)
+            .stdout(Stdio::from(
+                OpenOptions::new().write(true).open("/dev/full").unwrap(),
+            ))
+            .stderr(Stdio::piped());
+        if with_stdin {
+            cmd.stdin(Stdio::from(File::open(scene.fixtures.plus("in")).unwrap()));
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        cmd.output().unwrap()
+    };
+
+    for (args, with_stdin) in [
+        (&["--line-buffered", "-v", "^$"][..], true),
+        (&["-v", "^$"][..], true),
+        (&["-q", "--help"][..], false),
+    ] {
+        let output = run(args, with_stdin);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            "grep: write error: No space left on device\n",
+            "{args:?}"
+        );
+    }
+}
+
 #[test]
 fn files_without_match_with_nothing_selectable() {
     for args in [&["-L", "-m", "0", "pine"][..], &["-L", "-v", "-e", ""][..]] {

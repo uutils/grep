@@ -16,7 +16,7 @@ use std::io::{self, Seek as _, SeekFrom};
 use std::mem::ManuallyDrop;
 use std::ops::ControlFlow;
 use std::path::Path;
-use uucore::error::{ExitCode, FromIo, UResult};
+use uucore::error::{ExitCode, UResult, strip_errno};
 use walkdir::WalkDir;
 
 pub struct Searcher<'a> {
@@ -25,6 +25,7 @@ pub struct Searcher<'a> {
     matcher: Matcher<'a>,
     any_match: bool,
     had_error: bool,
+    had_write_error: bool,
     binary_notice_enabled: bool,
 
     // Per-session state
@@ -52,6 +53,7 @@ impl<'a> Searcher<'a> {
             matcher,
             any_match: false,
             had_error: false,
+            had_write_error: false,
             binary_notice_enabled: config.binary_mode == BinaryMode::Binary
                 && !config.quiet
                 && !config.count
@@ -144,9 +146,18 @@ impl<'a> Searcher<'a> {
     /// Flush output and produce the overall result.
     /// Returns true if any input matched.
     pub fn finish(mut self) -> UResult<()> {
-        self.writer
-            .flush()
-            .map_err_context(|| "(standard output)".to_string())?;
+        if self.had_write_error {
+            return Err(ExitCode::new(2));
+        }
+        if let Err(err) = self.writer.flush() {
+            let message = self
+                .writer
+                .take_write_error()
+                .unwrap_or_else(|| strip_errno(&err));
+            self.had_write_error = true;
+            self.writer.report_write_error(&message);
+            return Err(ExitCode::new(2));
+        }
 
         // With -q, a match yields exit status 0 even if an error (e.g. a
         // missing file) occurred earlier: GNU exits as soon as a line is
@@ -262,7 +273,14 @@ impl<'a> Searcher<'a> {
                 }
             }
             Ok(false) => {}
-            Err(err) => self.report_read_error(label, &err),
+            Err(err) => {
+                if let Some(message) = self.writer.take_write_error() {
+                    self.had_write_error = true;
+                    self.writer.report_write_error(&message);
+                    return ControlFlow::Break(());
+                }
+                self.report_read_error(label, &err);
+            }
         }
 
         ControlFlow::Continue(())
