@@ -2616,6 +2616,41 @@ fn color_when_never_synonyms(#[values("no", "none", "NEVER", "tty", "if-tty", "A
         .stdout_only("foo\n");
 }
 
+#[test]
+fn interval_count_limit() {
+    for args in [
+        &["-E", "w{32800}"][..],
+        &["w\\{2,50000\\}"][..],
+        &["-E", "w{,32768}"][..],
+        &["-E", "{32768}"][..],
+        &["w\\{32768,32768\\}"][..],
+    ] {
+        let (_s, mut c) = ucmd();
+        c.args(args)
+            .pipe_in("ww\n")
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("Regular expression too big");
+    }
+
+    // The largest accepted count still works.
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", "-c", "w{32767}"])
+        .pipe_in("ww\n")
+        .fails_with_code(1)
+        .stdout_only("0\n");
+
+    // Braces that are literal (escaped or inside a bracket expression) are not
+    // treated as an interval.
+    for pattern in ["[w{40000}]", r"w\{40000\}"] {
+        let (_s, mut c) = ucmd();
+        c.args(&["-E", "-c", pattern])
+            .pipe_in("w{40000}\n")
+            .succeeds()
+            .stdout_only("1\n");
+    }
+}
+
 #[rstest]
 fn ere_empty_interval_is_error(
     #[values("zq{}", "(zq){}", "[z]{}", "z*{}", r"\({}", r"a\.{}")] pattern: &str,
