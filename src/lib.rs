@@ -150,6 +150,27 @@ pub struct Config<'a> {
     pub color_config: ColorConfig<'a>,
 }
 
+/// GNU grep's diagnostic for an option it does not know: the long form is
+/// `grep: unrecognized option '--frobnicate'`, a short one names the first flag
+/// of the cluster, `grep: invalid option -- 'j'`, then the usage and help
+/// lines. The "grep: " prefix is written here — not taken from argv[0] —
+/// because on Windows the invoked binary is `grep.exe` and GNU grep never
+/// varies its own name in diagnostics.
+fn unknown_option_diagnostic(arg: &str) -> String {
+    let option = if let Some(long) = arg.strip_prefix("--") {
+        format!("unrecognized option '--{long}'")
+    } else {
+        let flags = arg.strip_prefix('-').unwrap_or(arg);
+        format!(
+            "invalid option -- '{}'",
+            flags.chars().next().unwrap_or('-')
+        )
+    };
+    format!(
+        "grep: {option}\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n"
+    )
+}
+
 /// A file named by `-f` or `--exclude-from` that cannot be read is a usage
 /// error for GNU grep: it exits 2, unlike the exit 1 of a search that found
 /// nothing.
@@ -175,8 +196,49 @@ fn read_pattern_file(path: &OsStr) -> UResult<String> {
 
 #[uucore::main(no_signals)]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
-    let args = expand_num_shorthand(args);
-    let matches = uucore::clap_localization::handle_clap_result_with_exit_code(uu_app(), args, 2)?;
+    let args: Vec<_> = expand_num_shorthand(args).into_iter().collect();
+    // An unknown option gets GNU grep's own diagnostic: one line naming the
+    // option, then the usage and help lines, exit status 2 (#214). Everything
+    // else keeps the general clap handling.
+    let matches = match uu_app().try_get_matches_from(args.iter().cloned()) {
+        Ok(matches) => matches,
+        Err(err) if err.kind() == clap::error::ErrorKind::UnknownArgument => {
+            match err.get(clap::error::ContextKind::InvalidArg) {
+                Some(clap::error::ContextValue::String(arg)) => {
+                    // clap reports a long option shorn of its `=value`; GNU
+                    // quotes the whole argument as typed.
+                    let full = if arg.starts_with("--") {
+                        args.iter()
+                            .map(std::ffi::OsStr::new)
+                            .find_map(|a| {
+                                let a = a.to_string_lossy();
+                                a.starts_with(arg.as_str()).then(|| a.into_owned())
+                            })
+                            .unwrap_or_else(|| arg.clone())
+                    } else {
+                        arg.clone()
+                    };
+                    // The diagnostic is written by hand with grep's own
+                    // "grep: " prefix, the way the rest of grep's messages
+                    // are, so it stays "grep:" on Windows too, where
+                    // argv[0]-derived util_name() would say "grep.exe:".
+                    // ExitCode(2) prints nothing more and sets the status.
+                    eprint!("{}", unknown_option_diagnostic(&full));
+                    return Err(ExitCode::new(2));
+                }
+                _ => uucore::clap_localization::handle_clap_result_with_exit_code(
+                    uu_app(),
+                    args.iter().cloned(),
+                    2,
+                )?,
+            }
+        }
+        Err(_) => uucore::clap_localization::handle_clap_result_with_exit_code(
+            uu_app(),
+            args.iter().cloned(),
+            2,
+        )?,
+    };
 
     // GNU grep ignores a malformed legacy match color without a warning.
     let grep_color = std::env::var("GREP_COLOR")
