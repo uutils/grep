@@ -674,6 +674,74 @@ fn max_count() {
 }
 
 #[test]
+fn lenient_count_values() {
+    // GNU accepts negative -m values as "no limit" and saturates huge ones.
+    for count in ["-1", "-3", "  -1", "123456789012345678901234"] {
+        let (_s, mut c) = ucmd();
+        c.args(&["-m", count, "x"])
+            .ignore_stdin_write_error()
+            .pipe_in("x1\nx2\ny\n")
+            .succeeds()
+            .stdout_only("x1\nx2\n");
+    }
+    let (_s, mut c) = ucmd();
+    c.args(&["--max-count=-3", "x"])
+        .pipe_in("x1\nx2\ny\n")
+        .succeeds()
+        .stdout_only("x1\nx2\n");
+
+    // Leading whitespace and huge values are accepted for context options.
+    let (_s, mut c) = ucmd();
+    c.args(&["-A", "  1", "x"])
+        .pipe_in("x\ny\nz\n")
+        .succeeds()
+        .stdout_only("x\ny\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-B", "123456789012345678901234", "z"])
+        .pipe_in("x\ny\nz\n")
+        .succeeds()
+        .stdout_only("x\ny\nz\n");
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-C", "99999999999999999999", "y"])
+        .pipe_in("x\ny\nz\n")
+        .succeeds()
+        .stdout_only("x\ny\nz\n");
+
+    // Negative zero is zero; -m -0 selects nothing and -A -0 adds no context.
+    let (_s, mut c) = ucmd();
+    c.args(&["-m", "-0", "x"])
+        .ignore_stdin_write_error()
+        .pipe_in("x\n")
+        .fails_with_code(1)
+        .no_stdout();
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-A", "-0", "x"])
+        .pipe_in("x\ny\n")
+        .succeeds()
+        .stdout_only("x\n");
+
+    // Invalid values still fail, including negative non-zero context lengths.
+    for count in ["2 ", "1x", "-", "0x10"] {
+        let (_s, mut c) = ucmd();
+        c.args(&["-m", count, "x"])
+            .pipe_in("x\n")
+            .fails_with_code(2);
+    }
+    for option in ["-A", "-B", "-C"] {
+        for count in ["-1", "-99999999999999999999", "1 "] {
+            let (_s, mut c) = ucmd();
+            c.args(&[option, count, "x"])
+                .pipe_in("x\n")
+                .fails_with_code(2)
+                .stderr_contains("invalid context length argument");
+        }
+    }
+}
+
+#[test]
 fn pattern_sources() {
     // Positional.
     let (_s, mut c) = ucmd();
