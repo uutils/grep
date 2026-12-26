@@ -202,9 +202,14 @@ impl<'a> Searcher<'a> {
                 // An exclude-dir pattern can match the directory's base name,
                 // its path as walked, or a starting point as written.
                 let globs = &self.config.exclude_dir_globs;
-                if globs.skips(entry.file_name())
-                    || globs.skips(entry.path().as_os_str())
-                    || (entry.depth() == 0 && globs.skips(start.as_os_str()))
+                // GNU grep does not apply --exclude-dir to the implicit "."
+                // walk root used when `-r` has no path operand, but it does
+                // apply it to an explicit "." operand.
+                let implicit_root = entry.depth() == 0 && strip_root;
+                if !implicit_root
+                    && (globs.skips(entry.file_name())
+                        || globs.skips(entry.path().as_os_str())
+                        || (entry.depth() == 0 && globs.skips(start.as_os_str())))
                 {
                     walker.skip_current_dir();
                 }
