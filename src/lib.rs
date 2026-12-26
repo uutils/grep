@@ -157,6 +157,11 @@ fn read_error(label: impl std::fmt::Display, err: &std::io::Error) -> Box<dyn UE
     USimpleError::new(2, format!("{label}: {}", strip_errno(err)))
 }
 
+/// Format a failed write to standard output like GNU grep, with exit status 2.
+pub(crate) fn output_write_error(err: &std::io::Error) -> Box<dyn UError> {
+    USimpleError::new(2, format!("write error: {}", strip_errno(err)))
+}
+
 /// Read a file named by `-f` or `--exclude-from`, where `-` means standard
 /// input. An unreadable file is mapped to the usage error here so both callers
 /// can simply use `?`.
@@ -176,7 +181,21 @@ fn read_pattern_file(path: &OsStr) -> UResult<String> {
 #[uucore::main(no_signals)]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let args = expand_num_shorthand(args);
-    let matches = uucore::clap_localization::handle_clap_result_with_exit_code(uu_app(), args, 2)?;
+    let matches = match uu_app().try_get_matches_from(args.iter().cloned()) {
+        Ok(matches) => matches,
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            if let Err(print_err) = err.print() {
+                return Err(output_write_error(&print_err));
+            }
+            return Ok(());
+        }
+        Err(_) => uucore::clap_localization::handle_clap_result_with_exit_code(uu_app(), args, 2)?,
+    };
 
     // GNU grep ignores a malformed legacy match color without a warning.
     let grep_color = std::env::var("GREP_COLOR")
