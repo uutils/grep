@@ -402,6 +402,13 @@ impl CompiledPattern {
             pattern
         };
 
+        let bre_whitespace_normalized = if config.regex_mode == RegexMode::Basic {
+            normalize_bre_whitespace_escapes(pattern)
+        } else {
+            None
+        };
+        let pattern = bre_whitespace_normalized.as_deref().unwrap_or(pattern);
+
         let null_data_normalized = if config.null_data {
             Some(normalize_null_data_dollar(pattern, config.regex_mode))
         } else {
@@ -790,6 +797,52 @@ fn find_bracket_subexpr_end(pattern: &[u8], start: usize, delimiter: u8) -> Opti
     (start..pattern.len().saturating_sub(1))
         .find(|&i| pattern[i] == delimiter && pattern[i + 1] == b']')
         .map(|i| i + 2)
+}
+
+/// GNU grep supports `\s` and `\S` as whitespace shorthands in basic regular
+/// expressions. Rewrite them to POSIX bracket classes: unlike Oniguruma's
+/// `\s`/`\S` operators, a negated POSIX class does not match invalid UTF-8
+/// bytes. Backslashes inside bracket expressions remain literal.
+fn normalize_bre_whitespace_escapes(pattern: &str) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    let mut out = Vec::with_capacity(pattern.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                let end = bracket_end(bytes, i + 1, RegexMode::Basic);
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+            }
+            b'\\' => match bytes.get(i + 1) {
+                Some(b's') => {
+                    out.extend_from_slice(b"[[:space:]]");
+                    changed = true;
+                    i += 2;
+                }
+                Some(b'S') => {
+                    out.extend_from_slice(b"[[:^space:]]");
+                    changed = true;
+                    i += 2;
+                }
+                Some(&next) => {
+                    out.push(b'\\');
+                    out.push(next);
+                    i += 2;
+                }
+                None => {
+                    out.push(b'\\');
+                    i += 1;
+                }
+            },
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    changed.then(|| String::from_utf8(out).unwrap_or_else(|_| pattern.to_string()))
 }
 
 /// Under `-z`, GNU grep's `$` matches only at the very end of the record, but
