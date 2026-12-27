@@ -20,6 +20,9 @@ use std::sync::Mutex;
 use uucore::error::{UResult, USimpleError};
 use uucore::show_warning;
 
+const INVALID_RANGE_END: &str = "Invalid range end";
+const UNMATCHED_BRACKET: &str = "Unmatched [, [^, [:, [., or [=";
+
 static ONIG_NEW_MUTEX: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,10 +62,9 @@ impl<'a> Matcher<'a> {
             .into_iter()
             .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
         let byte_locale = locale.is_some_and(|value| value == "C" || value == "POSIX");
-        let encoding = regex_encoding(byte_locale);
         let mut patterns = Vec::with_capacity(config.patterns.len());
         for raw in config.patterns {
-            patterns.push(CompiledPattern::compile(raw, config, encoding)?);
+            patterns.push(CompiledPattern::compile(raw, config, byte_locale)?);
         }
 
         // If we can reduce the whole pattern set to literal needles, keep a
@@ -356,7 +358,8 @@ struct CompiledPattern {
 }
 
 impl CompiledPattern {
-    fn compile(pattern: &str, config: &Config, encoding: OnigEncoding) -> UResult<Self> {
+    fn compile(raw_pattern: &str, config: &Config, byte_locale: bool) -> UResult<Self> {
+        let pattern = raw_pattern;
         let mut syntax = *match config.regex_mode {
             RegexMode::Fixed => Syntax::asis(),
             RegexMode::Basic => Syntax::grep(),
@@ -374,6 +377,8 @@ impl CompiledPattern {
         if config.regex_mode == RegexMode::Extended {
             // GNU grep -E reads an unmatched `)` as a literal.
             syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_ALLOW_UNMATCHED_CLOSE_SUBEXP);
+            // In POSIX ERE, a backslash in a bracket expression is a literal: `[\]` is valid.
+            syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
         }
 
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
@@ -392,16 +397,9 @@ impl CompiledPattern {
             ));
         }
 
-        let mut normalized_pattern = None;
-        let pattern = if config.regex_mode == RegexMode::Extended {
-            if let Some((op, rest)) = strip_leading_repeat_operator(pattern) {
-                show_warning!("{op} at start of expression");
-                normalized_pattern = Some(rest.to_string());
-            }
-            normalized_pattern.as_deref().unwrap_or(pattern)
-        } else {
-            pattern
-        };
+        let repeats_normalized =
+            (config.regex_mode == RegexMode::Extended).then(|| normalize_ere_repeats(pattern));
+        let pattern = repeats_normalized.as_deref().unwrap_or(pattern);
 
         let null_data_normalized = if config.null_data {
             Some(normalize_null_data_dollar(pattern, config.regex_mode))
@@ -409,6 +407,16 @@ impl CompiledPattern {
             None
         };
         let pattern = null_data_normalized.as_deref().unwrap_or(pattern);
+
+        // Last rewrite: the other ones do not expect escapes in brackets.
+        let mut collating_rewritten = None;
+        if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
+            && (pattern.contains("[.") || pattern.contains("[="))
+        {
+            collating_rewritten = Some(rewrite_collating_elements(pattern, byte_locale)?);
+            syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
+        }
+        let pattern = collating_rewritten.as_deref().unwrap_or(pattern);
 
         if config.regex_mode == RegexMode::Perl {
             // GNU grep supports `(?P<name>...)`.
@@ -441,33 +449,23 @@ impl CompiledPattern {
             }
         }
 
-        fn compile_with(
-            pattern: &str,
-            mode: RegexMode,
-            syntax: &Syntax,
-            options: RegexOptions,
-            encoding: OnigEncoding,
-        ) -> UResult<OnigRegex> {
-            OnigRegex::compile(pattern, syntax, options, encoding).map_err(|err| {
-                // GNU grep reports syntax errors with its own short messages
-                // (no pattern echoed), so translate the codes it has one for.
-                let message = gnu_syntax_error(err.code, pattern, mode).map_or_else(
-                    || format!("invalid pattern \"{pattern}\": {}", err.message),
-                    str::to_string,
-                );
-                USimpleError::new(2, message)
-            })
-        }
+        let compile_with = |options| {
+            OnigRegex::compile(pattern, &syntax, options, regex_encoding(byte_locale)).map_err(
+                |err| {
+                    // GNU grep reports syntax errors with its own short messages
+                    // (no pattern echoed), so translate the codes it has one for.
+                    let message = gnu_syntax_error(err.code, raw_pattern, config.regex_mode)
+                        .map_or_else(
+                            || format!("invalid pattern \"{raw_pattern}\": {}", err.message),
+                            str::to_string,
+                        );
+                    USimpleError::new(2, message)
+                },
+            )
+        };
 
-        let mode = config.regex_mode;
-        let leftmost = compile_with(pattern, mode, &syntax, options, encoding)?;
-        let longest_anchored = compile_with(
-            pattern,
-            mode,
-            &syntax,
-            options | RegexOptions::REGEX_OPTION_FIND_LONGEST,
-            encoding,
-        )?;
+        let leftmost = compile_with(options)?;
+        let longest_anchored = compile_with(options | RegexOptions::REGEX_OPTION_FIND_LONGEST)?;
         Ok(Self {
             leftmost,
             longest_anchored,
@@ -655,6 +653,7 @@ fn onig_match_result(result: i32) -> Result<Option<usize>, MatchError> {
 
 fn onig_error_message(code: i32, info: *const onig_sys::OnigErrorInfo) -> String {
     let mut buff = [0; onig_sys::ONIG_MAX_ERROR_MESSAGE_LEN as usize];
+    // SAFETY: `buff` has Oniguruma's max message size; `info` is only read when set.
     let len = unsafe { onig_sys::onig_error_code_to_str(buff.as_mut_ptr(), code, info) };
     String::from_utf8_lossy(&buff[..len as usize]).into_owned()
 }
@@ -667,13 +666,13 @@ fn gnu_syntax_error(code: i32, pattern: &str, mode: RegexMode) -> Option<&'stati
         return None;
     }
     match code {
-        ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => Some("Invalid range end"),
+        ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => Some(INVALID_RANGE_END),
         // A bracket opened at the very end of the pattern is reported
         // differently from one that is merely never closed.
         ONIGERR_PREMATURE_END_OF_CHAR_CLASS if bracket_opens_at_end(pattern.as_bytes()) => {
             Some("Invalid regular expression")
         }
-        ONIGERR_PREMATURE_END_OF_CHAR_CLASS => Some("Unmatched [, [^, [:, [., or [="),
+        ONIGERR_PREMATURE_END_OF_CHAR_CLASS => Some(UNMATCHED_BRACKET),
         ONIGERR_END_PATTERN_WITH_UNMATCHED_PARENTHESIS => Some("Unmatched ( or \\("),
         ONIGERR_UNMATCHED_CLOSE_PARENTHESIS => Some("Unmatched ) or \\)"),
         ONIGERR_END_PATTERN_AT_ESCAPE => Some("Trailing backslash"),
@@ -714,23 +713,86 @@ fn bracket_opens_at_end(pattern: &[u8]) -> bool {
     false
 }
 
-fn strip_leading_repeat_operator(pattern: &str) -> Option<(&'static str, &str)> {
-    match pattern.as_bytes().first()? {
-        b'?' => Some(("?", &pattern[1..])),
-        b'*' => Some(("*", &pattern[1..])),
-        b'+' => Some(("+", &pattern[1..])),
-        b'{' => strip_leading_interval_repeat(pattern).map(|rest| ("{...}", rest)),
-        _ => None,
-    }
+struct RepeatOperator {
+    name: &'static str,
+    allows_zero: bool,
 }
 
-fn strip_leading_interval_repeat(pattern: &str) -> Option<&str> {
-    let close = pattern.as_bytes().iter().position(|&b| b == b'}')?;
-    let body = &pattern[1..close];
-    let is_interval = !body.is_empty()
-        && body.bytes().all(|b| b.is_ascii_digit() || b == b',')
+/// Split a repeat operator off the start of `pattern`.
+fn strip_repeat_operator(pattern: &str) -> Option<(RepeatOperator, &str)> {
+    let (name, allows_zero, len) = match pattern.as_bytes().first()? {
+        b'?' => ("?", true, 1),
+        b'*' => ("*", true, 1),
+        b'+' => ("+", false, 1),
+        b'{' => {
+            let body = &pattern[1..pattern.find('}')?];
+            ("{...}", interval_minimum(body)? == 0, body.len() + 2)
+        }
+        _ => return None,
+    };
+    Some((RepeatOperator { name, allows_zero }, &pattern[len..]))
+}
+
+/// The minimum of the interval `{body}`, or `None` if it is not a valid one.
+fn interval_minimum(body: &str) -> Option<u32> {
+    let is_interval = body.bytes().all(|b| b.is_ascii_digit() || b == b',')
         && body.bytes().any(|b| b.is_ascii_digit());
-    is_interval.then_some(&pattern[close + 1..])
+    if !is_interval {
+        return None;
+    }
+    let (minimum, maximum) = body.split_once(',').unwrap_or((body, body));
+    let minimum = if minimum.is_empty() {
+        0
+    } else {
+        minimum.parse().ok()?
+    };
+    (maximum.is_empty() || minimum <= maximum.parse().ok()?).then_some(minimum)
+}
+
+/// Remove the repeat operators that have nothing to repeat, as Oniguruma rejects
+/// them. GNU grep ignores them at the start of an expression, with a warning.
+/// After `^` or `$`, they make the anchor optional if they allow zero repetitions.
+fn normalize_ere_repeats(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    let mut at_start = true;
+    let mut anchor = None;
+    loop {
+        while (at_start || anchor.is_some())
+            && let Some((operator, tail)) = strip_repeat_operator(rest)
+        {
+            if at_start {
+                show_warning!("{} at start of expression", operator.name);
+            }
+            if operator.allows_zero {
+                anchor = anchor.and(Some(""));
+            }
+            rest = tail;
+        }
+        let after_anchor = anchor.is_some();
+        out.push_str(anchor.take().unwrap_or_default());
+
+        let Some(c) = rest.chars().next() else {
+            return out;
+        };
+        let token_len = match c {
+            '[' => scan_bracket(rest.as_bytes(), 1).1,
+            '\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+            _ => c.len_utf8(),
+        };
+        let (token, tail) = rest.split_at(token_len);
+        rest = tail;
+        match c {
+            '^' | '$' => {
+                anchor = Some(token);
+                continue;
+            }
+            // Not an interval, so it is a literal.
+            '{' if at_start || after_anchor => out.push_str("\\{"),
+            _ => out.push_str(token),
+        }
+        at_start = matches!(c, '(' | '|');
+    }
 }
 
 /// Whether the extended `pattern` has an empty interval `{}` after something it
@@ -831,7 +893,8 @@ fn scan_bracket(pattern: &[u8], start: usize) -> (bool, usize) {
             && matches!(pattern.get(i + 2), Some(&other) if other != b']')
         {
             state |= HAS_RANGE_OR_CLASS;
-            i += 3;
+            // The end of the range can be a `[.c.]`: leave it to the next iteration.
+            i += if pattern[i + 2] == b'[' { 2 } else { 3 };
             continue;
         }
         state |= if c == b':' { LAST_IS_COLON } else { HAS_OTHER };
@@ -926,6 +989,92 @@ fn bracket_end(pattern: &[u8], start: usize, mode: RegexMode) -> usize {
         }
     }
     pattern.len()
+}
+
+/// Replace the `[.c.]` and `[=c=]` in bracket expressions with `c`, as Oniguruma
+/// does not support them. In the result, a backslash in a bracket is an escape.
+fn rewrite_collating_elements(pattern: &str, byte_locale: bool) -> UResult<String> {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        let token_len = match c {
+            '[' => scan_bracket(rest.as_bytes(), 1).1,
+            '\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+            _ => c.len_utf8(),
+        };
+        let (token, tail) = rest.split_at(token_len);
+        if c == '[' {
+            out.push('[');
+            rewrite_bracket_body(&token[1..], byte_locale, &mut out)?;
+        } else {
+            out.push_str(token);
+        }
+        rest = tail;
+    }
+    Ok(out)
+}
+
+fn rewrite_bracket_body(body: &str, byte_locale: bool, out: &mut String) -> UResult<()> {
+    let mut rest = body;
+    if let Some(negated) = body.strip_prefix('^') {
+        out.push('^');
+        rest = negated;
+    }
+    let mut can_start_range = false;
+    let mut in_range = false;
+    while let Some(c) = rest.chars().next() {
+        if c == '-' && can_start_range && !rest.starts_with("-]") {
+            out.push('-');
+            rest = &rest[1..];
+            can_start_range = false;
+            in_range = true;
+            continue;
+        }
+        can_start_range = !in_range;
+        let mut element_len = c.len_utf8();
+        if c == '['
+            && let Some(delimiter @ (b':' | b'.' | b'=')) = rest.as_bytes().get(1).copied()
+        {
+            let end = find_bracket_subexpr_end(rest.as_bytes(), 2, delimiter);
+            if delimiter != b':' {
+                let end = end.ok_or_else(|| USimpleError::new(2, UNMATCHED_BRACKET.to_string()))?;
+                push_collating_character(&rest[2..end - 2], byte_locale, out)?;
+                rest = &rest[end..];
+                // An equivalence class is a set, so it cannot be a range endpoint.
+                let starts_range = rest.starts_with('-') && !rest.starts_with("-]");
+                if delimiter == b'=' && (in_range || starts_range) {
+                    return Err(USimpleError::new(2, INVALID_RANGE_END.to_string()));
+                }
+                in_range = false;
+                continue;
+            }
+            element_len = end.unwrap_or(element_len);
+        } else if c == '\\' {
+            out.push('\\');
+        }
+        out.push_str(&rest[..element_len]);
+        rest = &rest[element_len..];
+        in_range = false;
+    }
+    Ok(())
+}
+
+/// Add the character `name` to a bracket expression, as a literal.
+fn push_collating_character(name: &str, byte_locale: bool, out: &mut String) -> UResult<()> {
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii() || !byte_locale => {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+            Ok(())
+        }
+        _ => Err(USimpleError::new(
+            2,
+            "Invalid collation character".to_string(),
+        )),
+    }
 }
 
 #[cfg(test)]

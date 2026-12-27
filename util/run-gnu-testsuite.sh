@@ -16,11 +16,16 @@
 # Get the GNU grep sources with:
 #   mkdir -p ../gnu.grep && (cd ../gnu.grep && bash ../grep/util/fetch-gnu.sh)
 #
-# Usage: ./util/run-gnu-testsuite.sh [options]
+# Usage: ./util/run-gnu-testsuite.sh [options] [TEST...]
+#
+# TEST is the name of a test from GNU grep's tests/ directory, with or without
+# the "tests/" prefix (e.g. "bre" or "tests/bre"). Without TEST, every test
+# listed in tests/Makefile.am is run.
 #
 # Options:
 #   -h, --help                Show this help message
 #   -v, --verbose             Show diagnostics for failing/skipped tests
+#                             (the whole output when TEST is given)
 #   -q, --quiet               Only print failures and the final summary
 #   --json-output FILE        Write results to FILE as JSON
 #
@@ -42,6 +47,7 @@ QUIET=false
 JSON_OUTPUT_FILE=""
 PER_TEST_TIMEOUT="${PER_TEST_TIMEOUT:-30}"
 DETAILED_RESULTS=()
+SELECTED_TESTS=()
 
 # Statistics
 TOTAL_TESTS=0
@@ -50,11 +56,14 @@ FAILED_TESTS=0
 SKIPPED_TESTS=0
 
 usage() {
-    echo "Usage: $0 [options]"
+    echo "Usage: $0 [options] [TEST...]"
+    echo
+    echo "Run only the given tests (e.g. 'bre' or 'tests/bre'); default: all of them."
     echo
     echo "Options:"
     echo "  -h, --help                Show this help message"
     echo "  -v, --verbose             Show diagnostics for failing/skipped tests"
+    echo "                            (the whole output when TEST is given)"
     echo "  -q, --quiet               Only print failures and the final summary"
     echo "  --json-output FILE        Write results to FILE as JSON"
     echo
@@ -128,7 +137,9 @@ while [[ $# -gt 0 ]]; do
         -v|--verbose) VERBOSE=true; shift ;;
         -q|--quiet) QUIET=true; shift ;;
         --json-output) JSON_OUTPUT_FILE="$2"; shift 2 ;;
-        *) echo "Unknown argument: $1"; usage; exit 1 ;;
+        --) shift; for t; do SELECTED_TESTS+=("${t#tests/}"); done; break ;;
+        -*) echo "Unknown argument: $1"; usage; exit 1 ;;
+        *) SELECTED_TESTS+=("${1#tests/}"); shift ;;
     esac
 done
 
@@ -292,13 +303,13 @@ run_gnu_test() {
         77)
             log_skip "$test_name"
             SKIPPED_TESTS=$((SKIPPED_TESTS + 1))
-            [[ "$VERBOSE" == "true" ]] && echo "$test_output" | head -3 | sed 's/^/  | /'
+            [[ "$VERBOSE" == "true" ]] && echo "$test_output" | head -"$SKIP_LINES" | sed 's/^/  | /'
             record_result "$test_name" "SKIP" "$test_output"
             ;;
         *)
             log_error "$test_name (exit $test_exit_code)"
             FAILED_TESTS=$((FAILED_TESTS + 1))
-            [[ "$VERBOSE" == "true" ]] && echo "$test_output" | head -10 | sed 's/^/  | /'
+            [[ "$VERBOSE" == "true" ]] && echo "$test_output" | head -"$FAIL_LINES" | sed 's/^/  | /'
             record_result "$test_name" "FAIL" "Exit code: $test_exit_code"
             ;;
     esac
@@ -318,9 +329,19 @@ collect_tests() {
     ' "$GNU_TESTS_DIR/Makefile.am"
 }
 
-log_info "Discovering tests from $GNU_TESTS_DIR/Makefile.am"
-mapfile -t TEST_LIST < <(collect_tests | sort -u)
-log_info "Found ${#TEST_LIST[@]} tests"
+# Lines of test output shown by --verbose; everything when tests are named.
+SKIP_LINES=3
+FAIL_LINES=10
+
+if [[ ${#SELECTED_TESTS[@]} -gt 0 ]]; then
+    TEST_LIST=("${SELECTED_TESTS[@]}")
+    SKIP_LINES=1000000
+    FAIL_LINES=1000000
+else
+    log_info "Discovering tests from $GNU_TESTS_DIR/Makefile.am"
+    mapfile -t TEST_LIST < <(collect_tests | sort -u)
+    log_info "Found ${#TEST_LIST[@]} tests"
+fi
 
 log_info "Starting test execution..."
 start_time=$(date +%s)
@@ -328,7 +349,18 @@ start_time=$(date +%s)
 for t in "${TEST_LIST[@]}"; do
     [[ -z "$t" ]] && continue
     test_path="$GNU_TESTS_DIR/$t"
-    [[ -f "$test_path" ]] || { log_warning "Listed test not found: $t"; continue; }
+    if [[ ! -f "$test_path" ]]; then
+        if [[ ${#SELECTED_TESTS[@]} -eq 0 ]]; then
+            log_warning "Listed test not found: $t"
+            continue
+        fi
+        # A test named on the command line must exist: count a typo as a failure.
+        log_error "$t (test not found in $GNU_TESTS_DIR)"
+        TOTAL_TESTS=$((TOTAL_TESTS + 1))
+        FAILED_TESTS=$((FAILED_TESTS + 1))
+        record_result "$t" "FAIL" "Test not found"
+        continue
+    fi
     run_gnu_test "$test_path"
 done
 

@@ -9,6 +9,7 @@ static UCMD_INIT: AtomicBool = AtomicBool::new(false);
 
 fn ucmd() -> (TestScenario, UCommand) {
     if !UCMD_INIT.swap(true, Ordering::Relaxed) {
+        // SAFETY: runs once; other test threads may read env concurrently (not strictly sound).
         unsafe { std::env::set_var("UUTESTS_BINARY_PATH", env!("CARGO_BIN_EXE_grep")) };
     }
 
@@ -120,9 +121,58 @@ fn regex_syntax_errors_use_gnu_messages() {
 #[test]
 fn ere_invalid_pattern_is_error() {
     let (_s, mut c) = ucmd();
-    c.args(&["-E", "["])
+    c.args(&["-E", "[a"])
         .fails_with_code(2)
-        .stderr_contains("Invalid regular expression");
+        .stderr_contains("Unmatched [, [^, [:, [., or [=");
+}
+
+#[rstest]
+#[case::star("jo$*", "jo\njon\nx\n", "jo\njon\n")]
+#[case::only_star("q$*", "q\nqa\nx\n", "q\nqa\n")]
+#[case::plus("jo$+", "jo\njon\n", "jo\n")]
+#[case::interval_from_zero("jo${0,2}", "jo\njon\n", "jo\njon\n")]
+#[case::interval_from_one("jo${1,2}", "jo\njon\n", "jo\n")]
+#[case::several("jo$+*", "jo\njon\n", "jo\njon\n")]
+#[case::caret_inside("k^*m", "km\nk\n", "km\n")]
+#[case::escaped(r"\$*m", "$$m\nm\nk\n", "$$m\nm\n")]
+#[case::bracket("k[$*]", "k$\nk*\nk\n", "k$\nk*\n")]
+#[case::reversed_bounds("^{4,3}k", "{4,3}k\nk\n", "{4,3}k\n")]
+fn ere_repeat_after_anchor(#[case] pattern: &str, #[case] input: &str, #[case] expected: &str) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", pattern])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn ere_repeat_after_anchor_keeps_group_numbers() {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", r"q$*(a)\1"])
+        .pipe_in("qa\n")
+        .fails_with_code(1)
+        .no_output();
+}
+
+#[rstest]
+// The anchor is optional, so it does not matter where `jo` is.
+#[case::star("^*jo", "*", "jo\nxjo\n")]
+#[case::plus("(^+jo)", "+", "jo\n")]
+#[case::interval("^{2}jo", "{...}", "jo\n")]
+#[case::dollar("$?jo", "?", "jo\nxjo\n")]
+#[case::alternative("z|*jo", "*", "jo\nxjo\n")]
+#[case::group("(+jo)", "+", "jo\nxjo\n")]
+fn ere_repeat_at_start_is_ignored(
+    #[case] pattern: &str,
+    #[case] operator: &str,
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", pattern])
+        .pipe_in("jo\nxjo\nk\n")
+        .succeeds()
+        .stdout_is(expected)
+        .stderr_contains(format!(": warning: {operator} at start of expression\n"));
 }
 
 #[test]
@@ -570,6 +620,109 @@ fn longest_match_semantics() {
         .stdout_only("\"x\"\n\"y\"\n");
 }
 
+// The input has one character per line; `expected` lists the ones that match.
+#[rstest]
+#[case::letter("[[.q.]x]", "qx")]
+#[case::range("[[.x.]-[.z.]]", "xz")]
+#[case::hyphen("[[.-.]]", "-")]
+#[case::hyphen_in_the_middle("[q[.-.]x]", "qx-")]
+#[case::hyphen_starts_range("[z[.-.]-0]", "z-.0")]
+#[case::hyphen_ends_range("[+-[.-.]]", "-+")]
+#[case::hyphen_after_class("[^[:alnum:][.-.]_]", r"^][\+.")]
+#[case::caret("[[.^.]]", "^")]
+#[case::caret_negated("[^[.^.][:alnum:]]", r"-][\_+.")]
+#[case::caret_and_hyphen("[[.-.]^]", "-^")]
+#[case::closing_bracket("[[.].]]", "]")]
+#[case::closing_bracket_negated("[^[.].][:alnum:]]", r"-^[\_+.")]
+#[case::closing_bracket_twice("[][.].]]", "]")]
+#[case::closing_bracket_ends_range("[X-[.].]]", r"][\")]
+#[case::after_closing_bracket("[]q[.x.]]", "qx]")]
+#[case::opening_bracket("[[.[.]]", "[")]
+#[case::backslash(r"[[.\.]]", r"\")]
+#[case::literal_backslash(r"[\[.q.]]", r"q\")]
+#[case::dot("[[...]]", ".")]
+#[case::equivalence("[[=q=]x]", "qx")]
+#[case::equivalence_negated("[^[=^=][:alnum:]]", r"-][\_+.")]
+#[case::equivalence_carets("[[=^=][=^=]]", "^")]
+#[case::equivalence_caret_and_hyphen("[[=^=][=-=]]", "-^")]
+#[case::equivalence_hyphen_first("[[=-=]^]", "-^")]
+#[case::equivalence_closing_bracket("[[=]=]]", "]")]
+#[case::equivalence_backslash(r"[[=\=]]", r"\")]
+#[case::equivalence_equal_sign("[[===]q]", "q")]
+#[case::equivalence_before_last_hyphen("[[=q=]-]", "q-")]
+#[case::equivalence_after_first_hyphen("[-[=q=]]", "q-")]
+#[case::equivalence_after_negated_hyphen("[^-[=q=][:digit:]]", r"xz^][\_+.")]
+#[case::equivalence_after_range("[x-z[=q=]]", "qxz")]
+#[case::equivalence_and_symbol("[[=q=][.x.]]", "qx")]
+fn collating_elements_in_brackets(
+    #[values("-G", "-E")] mode: &str,
+    #[case] pattern: &str,
+    #[case] expected: &str,
+) {
+    let one_per_line =
+        |characters: &str| -> String { characters.chars().flat_map(|c| [c, '\n']).collect() };
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, pattern])
+        .pipe_in(one_per_line(r"qxz-^][\_+.0"))
+        .succeeds()
+        .stdout_only(one_per_line(expected));
+}
+
+#[rstest]
+// `[[.[.]:alpha:]` is a bracket expression, followed by a literal `]`.
+#[case::not_a_class(&["[[.[.]:alpha:]]"], "p]\nq]\n", "p]\n")]
+#[case::equivalence_not_a_class(&["[[=[=]:alpha:]]"], "p]\nq]\n", "p]\n")]
+#[case::equivalence_multibyte(&["[[=é=]]"], "é\ne\n", "é\n")]
+#[case::equivalence_outside_bracket(&["[=q=]"], "q\n=\nx\n", "q\n=\n")]
+#[case::literal_after(&["[[.q.]]]"], "q]\nq\n", "q]\n")]
+#[case::escaped_bracket(&[r"\[[.q.]"], "[q\nq\n", "[q\n")]
+#[case::multibyte(&["[[.é.]]"], "é\ne\n", "é\n")]
+#[case::multibyte_range(&["[[.é.]-ë]"], "ê\ne\n", "ê\n")]
+#[case::fixed(&["-F", "[[.tab.]]"], "[[.tab.]]\ntab\n", "[[.tab.]]\n")]
+#[case::null_data(&["-z", "^[[.q.]$]$"], "$\0x\0q\0q\n\0", "$\0q\0")]
+fn collating_elements_context(#[case] args: &[&str], #[case] input: &str, #[case] expected: &str) {
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "en_US.UTF-8")
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn collating_symbol_error_shows_the_original_pattern() {
+    let (_s, mut c) = ucmd();
+    c.args(&[r"[[.-.]]\{1000000\}"])
+        .fails_with_code(2)
+        .stderr_contains(r#""[[.-.]]\{1000000\}""#);
+}
+
+#[rstest]
+#[case::name("[[.tab.]]", "Invalid collation character")]
+#[case::empty("[[..]]", "Invalid collation character")]
+#[case::multibyte_in_c_locale("[[.é.]]", "Invalid collation character")]
+#[case::unclosed("[[.q]", "Unmatched [, [^, [:, [., or [=")]
+#[case::unclosed_bracket("[[.q.]", "Unmatched [, [^, [:, [., or [=")]
+#[case::reversed_range("[x-[.q.]]", "Invalid range end")]
+#[case::equivalence_name("[[=qx=]]", "Invalid collation character")]
+#[case::equivalence_empty("[[==]]", "Invalid collation character")]
+#[case::equivalence_multibyte_in_c_locale("[[=é=]]", "Invalid collation character")]
+#[case::equivalence_unclosed("[[=q]", "Unmatched [, [^, [:, [., or [=")]
+#[case::equivalence_starts_range("[[=q=]-x]", "Invalid range end")]
+#[case::equivalence_ends_range("[q-[=x=]]", "Invalid range end")]
+fn invalid_collating_element_is_error(
+    #[values("-G", "-E")] mode: &str,
+    #[case] pattern: &str,
+    #[case] message: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C")
+        .args(&[mode, pattern])
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains(format!(": {message}\n"));
+}
+
 #[test]
 fn ignore_case_and_override() {
     let input = "Hello\nhELLO\nHELLO\nworld\n";
@@ -683,9 +836,9 @@ fn max_count() {
         .stderr_contains("grep: missing:");
 
     let (_s, mut c) = ucmd();
-    c.args(&["-m", "0", "-e", "["])
+    c.args(&["-m", "0", "-e", "[a"])
         .fails_with_code(2)
-        .stderr_contains("Invalid regular expression");
+        .stderr_contains("Unmatched [, [^, [:, [., or [=");
 
     // -A trailing context still printed after the cutoff.
     let (_s, mut c) = ucmd();
@@ -864,12 +1017,12 @@ fn inverted_empty_pattern_short_circuits() {
 
     // Pattern compilation fails before any input is read.
     let (_s, mut c) = ucmd();
-    c.args(&["-e", "", "-e", "[", "-v"])
+    c.args(&["-e", "", "-e", "[a", "-v"])
         .ignore_stdin_write_error()
         .pipe_in("a\n")
         .fails_with_code(2)
         .no_stdout()
-        .stderr_contains("Invalid regular expression");
+        .stderr_contains("Unmatched [, [^, [:, [., or [=");
 }
 
 #[test]
@@ -2006,6 +2159,36 @@ fn recursive_exclude_from_file() {
 }
 
 #[test]
+fn recursive_exclude_from_keeps_leading_whitespace() {
+    // Only trailing whitespace is trimmed from the exclude list, so a leading
+    // space is part of the file name and does not exclude the plain name.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.mkdir_all("tree");
+    scene.fixtures.write("tree/a.txt", "grep me\n");
+    scene.fixtures.write("tree/ a.txt", "grep me\n");
+    scene.fixtures.write("excludes", " a.txt\n");
+
+    c.args(&["-r", "-l", "--exclude-from=excludes", "grep", "tree"])
+        .succeeds()
+        .stdout_contains("a.txt")
+        .stdout_does_not_contain(" a.txt");
+}
+
+#[test]
+fn recursive_exclude_from_trims_trailing_whitespace() {
+    let (scene, mut c) = ucmd();
+    scene.fixtures.mkdir_all("tree");
+    scene.fixtures.write("tree/a.txt", "grep me\n");
+    scene.fixtures.write("tree/b.log", "grep me\n");
+    scene.fixtures.write("excludes", "a.txt  \n");
+
+    c.args(&["-r", "-l", "--exclude-from=excludes", "grep", "tree"])
+        .succeeds()
+        .stdout_contains("b.log")
+        .stdout_does_not_contain("a.txt");
+}
+
+#[test]
 fn exclude_from_dash_reads_standard_input() {
     // GNU grep reads the exclude list from standard input when the operand is
     // `-`; uu_grep used to look for a file literally named `-`.
@@ -2640,6 +2823,27 @@ fn ere_brace_without_interval_is_literal(
         .pipe_in("zq{w\nzq{}\n")
         .succeeds()
         .stdout_only("1\n");
+}
+
+#[rstest]
+#[case::closing(&[r"a[\]$"], "a\\\na\n", "a\\\n")]
+#[case::not_newline(&[r"[\n]"], "\\\nn\nx\n", "\\\nn\n")]
+#[case::range_start(&[r"[a\-z]"], "a\nm\n-\n", "a\nm\n")]
+#[case::negated(&[r"^[^\]$"], "\\\nk\n", "k\n")]
+#[case::after_bracket(&[r"^[]\]$"], "\\\n]\nk\n", "\\\n]\n")]
+#[case::null_data(&["-z", r"a[\]$"], "a\\", "a\\\0")]
+fn bracket_backslash_is_literal(
+    #[values("-G", "-E")] mode: &str,
+    #[case] args: &[&str],
+    #[case] input: &str,
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.arg(mode)
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
 }
 
 #[test]
