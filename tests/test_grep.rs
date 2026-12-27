@@ -1523,7 +1523,7 @@ fn color_never_emits_no_escapes() {
 }
 
 // Guard against treating empty TERM or "DUMB" as "dumb".
-#[cfg(all(unix, not(target_os = "cygwin")))]
+#[cfg(unix)]
 #[rstest]
 #[case::unset(None, false)]
 #[case::dumb(Some("dumb"), false)]
@@ -2370,7 +2370,7 @@ fn missing_option_argument_exits_with_code_two() {
 
 #[test]
 fn invalid_option_value_exits_with_code_two() {
-    for flag in ["--binary-files=foo", "--directories=foo"] {
+    for flag in ["--binary-files=foo", "--devices=foo"] {
         let (_s, mut c) = ucmd();
         c.args(&[flag, "x"])
             .fails_with_code(2)
