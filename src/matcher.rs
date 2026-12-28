@@ -409,6 +409,53 @@ fn plain_literal(pattern: &str, ignore_case: bool, mode: RegexMode) -> Option<Ve
     plain.then(|| pattern.as_bytes().to_vec())
 }
 
+/// GNU grep guards against stack overflow in the regex compiler and reports
+/// `stack overflow`; Oniguruma recurses once per group, so reject patterns
+/// nested deeper than this before compiling them.
+const MAX_NESTING_DEPTH: usize = 256;
+
+/// Whether `pattern` opens more than `MAX_NESTING_DEPTH` nested groups.
+fn exceeds_nesting_depth(pattern: &[u8], mode: RegexMode) -> bool {
+    if mode == RegexMode::Fixed {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < pattern.len() {
+        match pattern[i] {
+            b'\\' => {
+                if mode == RegexMode::Basic {
+                    match pattern.get(i + 1) {
+                        Some(b'(') => {
+                            depth += 1;
+                            if depth > MAX_NESTING_DEPTH {
+                                return true;
+                            }
+                        }
+                        Some(b')') => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                i += 2;
+            }
+            b'[' => i = bracket_end(pattern, i + 1, mode),
+            b'(' if mode != RegexMode::Basic => {
+                depth += 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return true;
+                }
+                i += 1;
+            }
+            b')' if mode != RegexMode::Basic => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 struct CompiledPattern {
     /// Default semantics. It's decently fast and used for searching.
     leftmost: OnigRegex,
@@ -421,6 +468,9 @@ struct CompiledPattern {
 impl CompiledPattern {
     fn compile(raw_pattern: &str, config: &Config, byte_locale: bool) -> UResult<Self> {
         let pattern = raw_pattern;
+        if exceeds_nesting_depth(pattern.as_bytes(), config.regex_mode) {
+            return Err(USimpleError::new(2, "stack overflow".to_string()));
+        }
         let mut syntax = *match config.regex_mode {
             RegexMode::Fixed => Syntax::asis(),
             RegexMode::Basic => Syntax::grep(),

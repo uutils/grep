@@ -160,6 +160,21 @@ fn ere_unmatched_close_paren_is_literal() {
         .stdout_only("a)\n");
 }
 
+#[test]
+fn deeply_nested_ere_reports_stack_overflow() {
+    // GNU's stack-overflow test feeds deeply nested `(` to `-E -f` and expects
+    // `grep: stack overflow` with exit 2 instead of crashing the process.
+    let pattern = "(".repeat(10_000);
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("parens", &pattern);
+    c.current_dir(scene.fixtures.subdir.as_path())
+        .args(&["-E", "-f", "parens"])
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("stack overflow")
+        .stderr_does_not_contain("overflowed its stack");
+}
+
 // A reversed bracket range like `[b-a]` must fail with exit 2 and GNU's
 // diagnostic "Invalid range end", in both basic and extended modes.
 #[rstest]
