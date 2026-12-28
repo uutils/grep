@@ -7,7 +7,7 @@ use crate::{Config, RegexMode};
 use memchr::memmem;
 use onig::{RegexOptions, Region, SearchOptions, Syntax, SyntaxBehavior, SyntaxOperator};
 use onig_sys::{
-    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, ONIGERR_MATCH_STACK_LIMIT_OVER,
+    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, ONIGERR_INVALID_BACKREF, ONIGERR_MATCH_STACK_LIMIT_OVER,
     ONIGERR_PREMATURE_END_OF_CHAR_CLASS, ONIGERR_RETRY_LIMIT_IN_MATCH_OVER,
     OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding, OnigEncodingASCII, OnigEncodingUTF8,
 };
@@ -524,6 +524,12 @@ impl CompiledPattern {
                             if config.regex_mode != RegexMode::Perl =>
                         {
                             UNMATCHED_BRACKET.to_string()
+                        }
+                        // GNU grep uses PCRE2's wording for -P, where
+                        // `(.)\2` reports "reference to non-existent
+                        // subpattern" rather than Oniguruma's message.
+                        ONIGERR_INVALID_BACKREF if config.regex_mode == RegexMode::Perl => {
+                            "reference to non-existent subpattern".to_string()
                         }
                         _ => format!("invalid pattern \"{raw_pattern}\": {}", err.message),
                     };

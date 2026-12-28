@@ -559,6 +559,36 @@ fn backtracking_limit_is_an_error_not_a_panic() {
 }
 
 #[test]
+fn perl_nonexistent_backref_uses_gnu_diagnostic() {
+    // GNU grep's pcre-wx-backref test: with -P and -w/-x, a reference to a
+    // group that does not exist reports PCRE's wording and exits 2.
+    for flag in ["-Px", "-Pw"] {
+        let (_s, mut c) = ucmd();
+        c.args(&[flag, r"(.)\2"])
+            .pipe_in("aa\n")
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("reference to non-existent subpattern")
+            .stderr_does_not_contain("invalid backref");
+
+        let (_s, mut c) = ucmd();
+        c.args(&[flag, r"(.)\1"])
+            .pipe_in("aa\n")
+            .succeeds()
+            .stdout_only("aa\n");
+    }
+
+    // A file input reports the same diagnostic without a file prefix.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("in", "aa\n");
+    c.current_dir(scene.fixtures.subdir.as_path())
+        .args(&["-Px", r"(.)\2", "in"])
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("reference to non-existent subpattern");
+}
+
+#[test]
 fn posix_character_classes() {
     let (_s, mut c) = ucmd();
     c.args(&["-E", "[[:digit:]]+"])
