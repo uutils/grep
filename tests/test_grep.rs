@@ -229,30 +229,41 @@ fn character_class_lookalike_is_valid(#[case] args: &[&str]) {
     c.args(args).pipe_in("w[:digit:]7d\n").succeeds();
 }
 
-#[test]
-fn max_count_rewinds_seekable_stdin() {
-    // -m stops mid-input after reading ahead. When standard input can seek,
-    // the unread remainder must be left in place for the next reader.
+// -m stops mid-input after reading ahead. When standard input can seek, the
+// unread remainder must be left in place for the next reader. That includes
+// binary input, where the selected line is not printed.
+#[rstest]
+#[case("q", "a\nq\nb\nq\nc\n", "b\nq\nc\n")]
+#[case("q", "q\nb\nz\0\n", "b\nz\0\n")]
+#[case("[q]", "q\nb\nz\0\n", "b\nz\0\n")]
+#[case("q", "b\nq\0", "")]
+fn max_count_rewinds_seekable_stdin(
+    #[case] pattern: &str,
+    #[case] input_text: &str,
+    #[case] expected_rest: &str,
+) {
     use std::fs::File;
-    use std::io::Read as _;
+    use std::io::{Read as _, Seek as _};
     use std::process::{Command, Stdio};
 
     let (scenario, _) = ucmd();
-    scenario.fixtures.write("lines", "a\nq\nb\nq\nc\n");
+    scenario.fixtures.write("lines", input_text);
     let mut input = File::open(scenario.fixtures.plus("lines")).unwrap();
 
     // A dup of the descriptor shares its file offset with the child.
     let status = Command::new(env!("CARGO_BIN_EXE_grep"))
-        .args(["-m1", "q"])
+        .args(["-m1", pattern])
         .stdin(Stdio::from(input.try_clone().unwrap()))
         .stdout(Stdio::null())
         .status()
         .unwrap();
     assert!(status.success());
 
+    let consumed = (input_text.len() - expected_rest.len()) as u64;
+    assert_eq!(input.stream_position().unwrap(), consumed);
     let mut rest = String::new();
     input.read_to_string(&mut rest).unwrap();
-    assert_eq!(rest, "b\nq\nc\n");
+    assert_eq!(rest, expected_rest);
 }
 
 // Once -m is satisfied grep must exit without waiting for more input, even
@@ -283,13 +294,13 @@ fn max_count_literal_stops_reading_open_pipe(#[case] args: &[&str], #[case] expe
 
 #[test]
 fn max_count_literal_still_detects_binary_in_read_chunk() {
-    // The chunk holding the N-th match is still scanned for NUL, so a NUL after
-    // it gives the binary notice, the same as without another match before it.
+    // The chunk holding the N-th match is scanned for NUL, so a NUL in it
+    // gives the binary notice and suppresses output in that block.
     let (_s, mut c) = ucmd();
     c.args(&["-m1", "word"])
         .pipe_in("word\nword\nfoo\0\n")
         .succeeds()
-        .stdout_is("word\n")
+        .no_stdout()
         .stderr_contains("binary file matches");
 }
 
@@ -2690,30 +2701,107 @@ fn slow_path_binary_handling() {
         .succeeds()
         .stdout_is_bytes(b"hit\0\n");
 
-    // A NUL after the matched line means binariness is discovered at EOF, so
-    // the line is printed first and the notice is emitted during finalization.
-    scene.fixtures.write_bytes("late", b"hit\nno\0\n");
+    // A NUL in the same block as a matched line suppresses the match.
+    scene.fixtures.write_bytes("same_block", b"hit\nno\0\n");
+    scene
+        .cmd(env!("CARGO_BIN_EXE_grep"))
+        .args(&["[h]it", "same_block"])
+        .succeeds()
+        .no_stdout()
+        .stderr_contains("binary file matches");
+
+    // A NUL in a later block allows earlier blocks to print their matches.
+    // Nothing is suppressed, so there is no notice either.
+    let mut late = b"hit\n".to_vec();
+    late.resize(150 * 1024, b'y');
+    late.extend(b"\nno\0\n");
+    scene.fixtures.write_bytes("late", &late);
     scene
         .cmd(env!("CARGO_BIN_EXE_grep"))
         .args(&["[h]it", "late"])
         .succeeds()
-        .stdout_is("hit\n")
-        .stderr_contains("binary file matches");
+        .stdout_only("hit\n");
 }
 
 #[test]
-fn fast_path_binary_detected_after_a_printed_line() {
-    // A NUL that appears only after the last match in the buffer marks the file
-    // binary on the fast path *after* an earlier match was already printed: the
-    // printed line stays and the trailing notice is still emitted.
+fn binary_notice_only_for_a_suppressed_match() {
+    // A match printed before the block with the NUL stays. The notice appears
+    // only if a later selected line has to be suppressed.
     let (scene, _) = ucmd();
-    scene.fixtures.write_bytes("b", b"hit\nno\0\n");
+    let mut data = b"hit\n".to_vec();
+    data.resize(150 * 1024, b'y');
+    data.extend(b"\nno\0\n");
+    scene.fixtures.write_bytes("quiet", &data);
+    data.extend(b"hit\n");
+    scene.fixtures.write_bytes("noisy", &data);
+    for pattern in ["hit", "h.t"] {
+        scene
+            .cmd(env!("CARGO_BIN_EXE_grep"))
+            .args(&[pattern, "quiet"])
+            .succeeds()
+            .stdout_only("hit\n");
+        scene
+            .cmd(env!("CARGO_BIN_EXE_grep"))
+            .args(&[pattern, "noisy"])
+            .succeeds()
+            .stdout_is("hit\n")
+            .stderr_contains("binary file matches");
+    }
+}
+
+#[test]
+fn after_context_continues_into_the_block_with_a_nul() {
+    // The match was printed before any NUL was read, so its context follows,
+    // up to a line that holds a NUL itself.
+    let (scene, _) = ucmd();
+    let long = "y".repeat(150 * 1024);
+    let head = format!("hit\n{long}\nc\n");
+    scene
+        .fixtures
+        .write_bytes("b", format!("{head}z\0\nd\n").as_bytes());
+    for args in [["-A1", "hit"], ["-A1", "h.t"]] {
+        scene
+            .cmd(env!("CARGO_BIN_EXE_grep"))
+            .args(&args)
+            .arg("b")
+            .succeeds()
+            .stdout_only(format!("hit\n{long}\n"));
+    }
+    scene
+        .cmd(env!("CARGO_BIN_EXE_grep"))
+        .args(&["-A5", "hit", "b"])
+        .succeeds()
+        .stdout_only(head);
+}
+
+#[test]
+fn nul_in_earlier_block_without_match_hides_later_match() {
+    let (scene, _) = ucmd();
+    let mut data = b"x\0\n".to_vec();
+    data.resize(data.len() + 150 * 1024, b'y');
+    data.extend(b"\nhit\n");
+    scene.fixtures.write_bytes("b", &data);
     scene
         .cmd(env!("CARGO_BIN_EXE_grep"))
         .args(&["hit", "b"])
         .succeeds()
-        .stdout_is("hit\n")
+        .no_stdout()
         .stderr_contains("binary file matches");
+}
+
+#[test]
+fn nul_later_in_small_file_hides_earlier_matches() {
+    // The second input has its NUL in an unterminated last line.
+    for input in [&b"plum\nlime\nfig\x00\nlime\n"[..], b"plum\nlime\nfig\x00"] {
+        for pattern in ["lime", "l.me", "lime|plum"] {
+            let (_s, mut c) = ucmd();
+            c.args(&["-E", pattern])
+                .pipe_in(input)
+                .succeeds()
+                .no_stdout()
+                .stderr_contains("binary file matches");
+        }
+    }
 }
 
 #[test]
