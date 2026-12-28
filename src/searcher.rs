@@ -12,6 +12,8 @@ use memchr::memmem::Finder;
 use memchr::{memchr, memchr_iter, memrchr};
 use std::ffi::OsStr;
 use std::fs::File;
+#[cfg(unix)]
+use std::fs::Metadata;
 use std::io::{self, Seek as _, SeekFrom};
 use std::mem::ManuallyDrop;
 use std::ops::ControlFlow;
@@ -42,6 +44,42 @@ pub struct Searcher<'a> {
 /// The `-T` field width for an input of `size` bytes: the digits of its size.
 fn padded_width(size: u64) -> usize {
     size.max(1).ilog10() as usize + 1
+}
+
+fn input_is_output_error() -> io::Error {
+    io::Error::other("input file is also the output")
+}
+
+/// Whether `file` refers to the same regular file as standard output.
+#[cfg(unix)]
+fn input_is_stdout(file: &File) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let Ok(input) = file.metadata() else {
+        return false;
+    };
+    if !input.is_file() {
+        return false;
+    }
+    let stdout_fd = io::stdout().as_raw_fd();
+    // SAFETY: stdout's file descriptor is valid for the process lifetime, and
+    // ManuallyDrop prevents this borrow from closing it.
+    let stdout = ManuallyDrop::new(unsafe { File::from_raw_fd(stdout_fd) });
+    same_file(&input, &stdout.metadata().ok())
+}
+
+#[cfg(unix)]
+fn same_file(input: &Metadata, output: &Option<Metadata>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    output
+        .as_ref()
+        .is_some_and(|out| out.is_file() && out.dev() == input.dev() && out.ino() == input.ino())
+}
+
+#[cfg(not(unix))]
+fn input_is_stdout(_file: &File) -> bool {
+    false
 }
 
 impl<'a> Searcher<'a> {
@@ -113,6 +151,10 @@ impl<'a> Searcher<'a> {
         };
 
         let path = Path::new(self.config.label);
+
+        if !self.allows_same_input_and_output() && input_is_stdout(&stdin) {
+            return self.record_result(path.as_os_str(), Err(input_is_output_error()));
+        }
 
         // Like a named file, a regular file on stdin sizes the field from its
         // length; anything else (a pipe, a terminal) gets a fixed width.
@@ -245,6 +287,9 @@ impl<'a> Searcher<'a> {
 
     fn process_file(&mut self, lb: &mut LineBuffer, path: &Path) -> ControlFlow<()> {
         let result = File::open(path).and_then(|mut file| {
+            if !self.allows_same_input_and_output() && input_is_stdout(&file) {
+                return Err(input_is_output_error());
+            }
             if self.writer.wants_padded_line_numbers() {
                 let file_size = file.metadata().map_or(0, |m| m.len());
                 self.writer.set_line_number_width(padded_width(file_size));
@@ -270,6 +315,16 @@ impl<'a> Searcher<'a> {
         }
 
         ControlFlow::Continue(())
+    }
+
+    /// Options under which GNU grep permits reading a file whose contents are
+    /// also being appended to standard output.
+    fn allows_same_input_and_output(&self) -> bool {
+        self.config.quiet
+            || self.config.count
+            || self.config.files_with_matches
+            || self.config.files_without_match
+            || matches!(self.config.max_count, Some(0 | 1))
     }
 
     fn session_any_match(&self) -> bool {
