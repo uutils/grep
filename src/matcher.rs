@@ -378,13 +378,8 @@ impl CompiledPattern {
             syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
         }
 
-        if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
-            && has_confusing_bracket(pattern.as_bytes())
-        {
-            return Err(USimpleError::new(
-                2,
-                "character class syntax is [[:space:]], not [:space:]".to_string(),
-            ));
+        if let Err(msg) = precheck_pattern(pattern.as_bytes(), config.regex_mode) {
+            return Err(USimpleError::new(2, msg.to_string()));
         }
 
         if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern.as_bytes()) {
@@ -776,27 +771,64 @@ fn has_empty_interval(pattern: &[u8]) -> bool {
     false
 }
 
-/// True when `pattern` holds a bracket expression that looks like a misspelled
-/// character class, e.g. `[:space:]` instead of `[[:space:]]`. GNU grep rejects
-/// those: a bracket whose first and last characters are colons, that holds at
-/// least one other character, and that contains no range, class, equivalence
-/// class or collating element.
-fn has_confusing_bracket(pattern: &[u8]) -> bool {
+/// The largest interval count GNU grep accepts, in either bound.
+const MAX_INTERVAL_COUNT: u32 = 32767;
+
+/// Inspects `pattern` before compilation for errors that Oniguruma does not reject
+/// as GNU grep does: interval counts above [`MAX_INTERVAL_COUNT`] and misspelled
+/// character classes such as `[:space:]`. The latter are brackets whose first and
+/// last characters are colons, that hold at least one other character, and that
+/// contain no range, class, equivalence class or collating element.
+fn precheck_pattern(pattern: &[u8], mode: RegexMode) -> Result<(), &'static str> {
+    if !matches!(mode, RegexMode::Basic | RegexMode::Extended) {
+        return Ok(());
+    }
+    let extended = mode == RegexMode::Extended;
     let mut i = 0;
     while i < pattern.len() {
         match pattern[i] {
+            b'\\' if !extended && pattern.get(i + 1) == Some(&b'{') => {
+                if interval_over_limit(pattern, i + 2, b"\\}") {
+                    return Err("Regular expression too big");
+                }
+                i += 2;
+            }
             b'\\' => i += 2,
             b'[' => {
                 let (confusing, next) = scan_bracket(pattern, i + 1);
                 if confusing {
-                    return true;
+                    return Err("character class syntax is [[:space:]], not [:space:]");
                 }
                 i = next;
+            }
+            b'{' if extended => {
+                if interval_over_limit(pattern, i + 1, b"}") {
+                    return Err("Regular expression too big");
+                }
+                i += 1;
             }
             _ => i += 1,
         }
     }
-    false
+    Ok(())
+}
+
+/// Whether the interval body at `start`, `m`, `m,`, `,n` or `m,n` followed
+/// by `close`, has a count above [`MAX_INTERVAL_COUNT`].
+fn interval_over_limit(pattern: &[u8], start: usize, close: &[u8]) -> bool {
+    let rest = &pattern[start..];
+    let len = rest
+        .iter()
+        .take_while(|&&b| b == b',' || b.is_ascii_digit())
+        .count();
+    let (body, tail) = rest.split_at(len);
+    tail.starts_with(close)
+        && body.iter().filter(|&&b| b == b',').count() <= 1
+        && body.split(|&b| b == b',').any(|count| {
+            count.iter().fold(0u32, |n, &b| {
+                n.saturating_mul(10).saturating_add(u32::from(b - b'0'))
+            }) > MAX_INTERVAL_COUNT
+        })
 }
 
 /// Scan the body of a bracket expression starting at `start` (just past the
@@ -1027,7 +1059,7 @@ fn push_collating_character(name: &str, byte_locale: bool, out: &mut String) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        MatchError, has_confusing_bracket, match_error_message, onig_match_result, plain_literal,
+        MatchError, match_error_message, onig_match_result, plain_literal, precheck_pattern,
         utf8_char_step,
     };
     use crate::RegexMode;
@@ -1129,7 +1161,36 @@ mod tests {
             "[:x:]",
             "ab[:blank:]",
         ] {
-            assert!(has_confusing_bracket(p.as_bytes()), "pattern {p:?}");
+            assert_eq!(
+                precheck_pattern(p.as_bytes(), RegexMode::Basic),
+                Err("character class syntax is [[:space:]], not [:space:]"),
+                "pattern {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_interval_counts() {
+        assert_eq!(
+            precheck_pattern(b"a\\{32768\\}", RegexMode::Basic),
+            Err("Regular expression too big")
+        );
+        assert_eq!(
+            precheck_pattern(b"a{0,32768}", RegexMode::Extended),
+            Err("Regular expression too big")
+        );
+        assert_eq!(
+            precheck_pattern(b"a\\{0,32767\\}", RegexMode::Basic),
+            Ok(())
+        );
+        assert_eq!(precheck_pattern(b"a{32767}", RegexMode::Extended), Ok(()));
+        // Not an interval, so the braces are literal and there is no count to limit.
+        for p in ["a{x,40000}", "a{40000,x}", "a{1,2,40000}"] {
+            assert_eq!(
+                precheck_pattern(p.as_bytes(), RegexMode::Extended),
+                Ok(()),
+                "pattern {p:?}"
+            );
         }
     }
 
@@ -1149,7 +1210,11 @@ mod tests {
             "[:digit:",       // unterminated
             "[a-z]+[0-9]",    // no colons at all
         ] {
-            assert!(!has_confusing_bracket(p.as_bytes()), "pattern {p:?}");
+            assert_eq!(
+                precheck_pattern(p.as_bytes(), RegexMode::Basic),
+                Ok(()),
+                "pattern {p:?}"
+            );
         }
     }
 
