@@ -525,6 +525,20 @@ fn perl_regexp_duplicate_patterns() {
         .stderr_contains("only supports a single pattern");
 }
 
+#[rstest]
+#[case("-P")]
+#[case("-Pw")]
+#[case("-Px")]
+fn perl_invalid_backref_uses_gnu_message(#[case] flag: &str) {
+    let (_s, mut c) = ucmd();
+    c.args(&[flag, r"(.)\2"])
+        .pipe_in("aa\n")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("grep: reference to non-existent subpattern\n")
+        .stderr_does_not_contain("invalid pattern");
+}
+
 #[test]
 fn backtracking_limit_is_an_error_not_a_panic() {
     // A catastrophic backtracking pattern with -P reports exceeded backtracking limit and exits 2.
