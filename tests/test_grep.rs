@@ -2497,6 +2497,41 @@ fn exit_codes_basic_triad() {
 }
 
 #[test]
+fn missing_option_argument_exits_with_code_two() {
+    for flag in [
+        "-e",
+        "-f",
+        "-m",
+        "-A",
+        "-B",
+        "-C",
+        "--regexp",
+        "--file",
+        "--max-count",
+        "--after-context",
+        "--before-context",
+        "--context",
+    ] {
+        let (_s, mut c) = ucmd();
+        c.arg(flag)
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("a value is required for");
+    }
+}
+
+#[test]
+fn invalid_option_value_exits_with_code_two() {
+    for flag in ["--binary-files=foo", "--devices=foo"] {
+        let (_s, mut c) = ucmd();
+        c.args(&[flag, "x"])
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("invalid value 'foo'");
+    }
+}
+
+#[test]
 fn error_outranks_match_in_exit_code() {
     let (scene, mut c) = ucmd();
     scene.fixtures.write("real", "x\n");
