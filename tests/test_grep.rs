@@ -3119,6 +3119,70 @@ fn diagnostics_follow_earlier_output() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn input_file_that_is_also_stdout_is_rejected() {
+    use std::fs::OpenOptions;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let (scene, _) = ucmd();
+    let run = |args: &[&str], with_stdin: bool| {
+        let out = scene.fixtures.plus("out");
+        std::fs::write(&out, "0\n".repeat(150_000)).unwrap();
+        let stdout = OpenOptions::new().append(true).open(&out).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_grep"));
+        cmd.current_dir(scene.fixtures.as_string())
+            .args(args)
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::piped());
+        if with_stdin {
+            cmd.stdin(Stdio::from(std::fs::File::open(&out).unwrap()));
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return Some(child.wait_with_output().unwrap());
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    for (args, with_stdin, label) in [
+        (&["0", "out"][..], false, "out"),
+        (&["0", "-"][..], true, "(standard input)"),
+        (&["0"][..], true, "(standard input)"),
+    ] {
+        let output = run(args, with_stdin).expect("grep looped on its own output");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("grep: {label}: input file is also the output\n"),
+            "{args:?}"
+        );
+    }
+
+    for args in [
+        &["-q", "0", "out"][..],
+        &["-m1", "0", "out"][..],
+        &["-l", "0", "out"][..],
+        &["-L", "0", "out"][..],
+        &["-c", "0", "out"][..],
+    ] {
+        let output = run(args, false).expect("grep looped while reading its own output");
+        assert_ne!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
 #[test]
 fn files_without_match_with_nothing_selectable() {
     for args in [&["-L", "-m", "0", "pine"][..], &["-L", "-v", "-e", ""][..]] {
