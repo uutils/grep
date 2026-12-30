@@ -108,8 +108,14 @@ impl<'a> Matcher<'a> {
         let whole_line = [(0, line.len())];
         let split = self.split_at_invalid_utf8(line);
         let segments = split.as_deref().unwrap_or(&whole_line);
-        let mut iter = MatchIter::new(&self.patterns, line, segments, self.byte_locale)
-            .map_err(|e| self.to_io_error(e))?;
+        let mut iter = MatchIter::new(
+            &self.patterns,
+            line,
+            &whole_line,
+            segments,
+            self.byte_locale,
+        )
+        .map_err(|e| self.to_io_error(e))?;
         while let Some((start, end)) = iter.next_match().map_err(|e| self.to_io_error(e))? {
             any_seen = true;
             // Drop matches that don't span the whole line if `-x` was requested.
@@ -152,7 +158,7 @@ impl<'a> Matcher<'a> {
             let split = self.split_at_invalid_utf8(line);
             let segments = split.as_deref().unwrap_or(&whole_line);
             for p in &self.patterns {
-                if p.is_match(line, segments)
+                if p.is_match(line, p.segments(&whole_line, segments))
                     .map_err(|e| self.to_io_error(e))?
                 {
                     return Ok((!self.config.invert_match).then(Vec::new));
@@ -260,6 +266,7 @@ impl<'a> MatchIter<'a> {
     fn new(
         patterns: &'a [CompiledPattern],
         line: &'a [u8],
+        whole_line: &'a [Segment],
         segments: &'a [Segment],
         byte_locale: bool,
     ) -> Result<Self, MatchError> {
@@ -268,7 +275,7 @@ impl<'a> MatchIter<'a> {
             let mut c = Cursor {
                 pattern,
                 line,
-                segments,
+                segments: pattern.segments(whole_line, segments),
                 byte_locale,
                 offset: 0,
                 pending: None,
@@ -417,6 +424,8 @@ struct CompiledPattern {
     /// entire haystack to find the longest. This makes it unsuitable for searching,
     /// but it's perfect for a second, anchored match pass for POSIX semantics.
     longest_anchored: OnigRegex,
+    /// The pattern is not valid UTF-8, so it is matched byte by byte.
+    byte_pattern: bool,
 }
 
 impl CompiledPattern {
@@ -519,7 +528,8 @@ impl CompiledPattern {
 
         // The UTF-8 encoding rejects a pattern that is not valid UTF-8 (only -F
         // lets one through), so match its bytes one by one.
-        let byte_pattern = byte_locale || std::str::from_utf8(pattern).is_err();
+        let invalid_utf8 = std::str::from_utf8(pattern).is_err();
+        let byte_pattern = byte_locale || invalid_utf8;
         let compile_with = |options| {
             OnigRegex::compile(pattern, &syntax, options, regex_encoding(byte_pattern)).map_err(
                 |err| {
@@ -549,7 +559,14 @@ impl CompiledPattern {
         Ok(Self {
             leftmost,
             longest_anchored,
+            byte_pattern: invalid_utf8,
         })
+    }
+
+    /// The parts of a line to search: only its valid UTF-8, unless the pattern
+    /// itself holds invalid bytes to find.
+    fn segments<'a>(&self, whole_line: &'a [Segment], valid: &'a [Segment]) -> &'a [Segment] {
+        if self.byte_pattern { whole_line } else { valid }
     }
 
     /// Find the leftmost match in `segment` starting at or after `offset`.
