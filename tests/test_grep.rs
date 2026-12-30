@@ -896,22 +896,31 @@ fn empty_pattern_file_does_not_open_input(#[values("-G", "-E", "-F")] syntax: &s
         .no_output();
 }
 
-#[test]
-fn fixed_pattern_file_may_hold_invalid_utf8() {
+#[rstest]
+fn fixed_pattern_file_may_hold_invalid_utf8(
+    #[values("C", "C.UTF-8")] locale: &str,
+    #[values(&b"\xff"[..], &b"\x80"[..], &b"caf\xe9"[..])] pattern: &[u8],
+) {
     // -F matches bytes, so a pattern file need not be valid UTF-8.
     let (scene, mut c) = ucmd();
-    scene.fixtures.write_bytes("pats", b"\xff\n");
-    scene.fixtures.write_bytes("input", b"a\xffb\nzz\n");
-    c.args(&["-aF", "-f", "pats", "input"])
-        .succeeds()
-        .stdout_only_bytes(b"a\xffb\n");
-
-    // Case folding needs text: report it rather than silently miss.
+    let line = [b"a ", pattern, b" b\n"].concat();
     scene
-        .ucmd()
+        .fixtures
+        .write_bytes("pats", &[pattern, b"\n"].concat());
+    scene
+        .fixtures
+        .write_bytes("input", &[&line[..], b"zz\n"].concat());
+    c.env("LC_ALL", locale)
+        .args(&["-aF", "-f", "pats", "input"])
+        .succeeds()
+        .stdout_only_bytes(&line);
+
+    scene
+        .cmd(env!("CARGO_BIN_EXE_grep"))
+        .env("LC_ALL", locale)
         .args(&["-aiF", "-f", "pats", "input"])
-        .fails_with_code(2)
-        .stderr_contains("stream did not contain valid UTF-8");
+        .succeeds()
+        .stdout_only_bytes(&line);
 }
 
 #[test]

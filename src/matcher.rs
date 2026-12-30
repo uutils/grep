@@ -11,6 +11,7 @@ use onig_sys::{
     ONIGERR_PREMATURE_END_OF_CHAR_CLASS, ONIGERR_RETRY_LIMIT_IN_MATCH_OVER,
     OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding, OnigEncodingASCII, OnigEncodingUTF8,
 };
+use std::borrow::Cow;
 use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -356,15 +357,6 @@ struct CompiledPattern {
 
 impl CompiledPattern {
     fn compile(raw_pattern: &[u8], config: &Config, byte_locale: bool) -> UResult<Self> {
-        // Only fixed strings can be matched as raw bytes; a regex needs text,
-        // and so does case folding.
-        let text = std::str::from_utf8(raw_pattern);
-        if text.is_err() && (config.regex_mode != RegexMode::Fixed || config.ignore_case) {
-            return Err(USimpleError::new(
-                2,
-                "stream did not contain valid UTF-8".to_string(),
-            ));
-        }
         let pattern = raw_pattern;
         let mut syntax = *match config.regex_mode {
             RegexMode::Fixed => Syntax::asis(),
@@ -403,40 +395,30 @@ impl CompiledPattern {
             ));
         }
 
-        let repeats_normalized = match text {
-            Ok(text) if config.regex_mode == RegexMode::Extended => {
-                Some(normalize_ere_repeats(text))
+        // Only the regex modes rewrite the pattern, and theirs is always text.
+        // -F takes the bytes as they are.
+        let mut rewritten = None;
+        if config.regex_mode != RegexMode::Fixed {
+            let mut text = Cow::Borrowed(
+                std::str::from_utf8(raw_pattern)
+                    .map_err(|_| USimpleError::new(2, "pattern must be valid UTF-8"))?,
+            );
+            if config.regex_mode == RegexMode::Extended {
+                text = Cow::Owned(normalize_ere_repeats(&text));
             }
-            _ => None,
-        };
-        let pattern = repeats_normalized.as_deref().map_or(pattern, str::as_bytes);
-
-        // Non-UTF-8 patterns only reach this point in fixed mode, which the
-        // rewrite leaves untouched.
-        let null_data_normalized = match std::str::from_utf8(pattern) {
-            Ok(text) if config.null_data => {
-                Some(normalize_null_data_dollar(text, config.regex_mode))
+            if config.null_data {
+                text = Cow::Owned(normalize_null_data_dollar(&text, config.regex_mode));
             }
-            _ => None,
-        };
-        let pattern = null_data_normalized
-            .as_deref()
-            .map_or(pattern, str::as_bytes);
-
-        // Last rewrite: the other ones do not expect escapes in brackets.
-        // Non-UTF-8 patterns only reach this point in fixed mode, which has no
-        // bracket expressions.
-        let mut collating_rewritten = None;
-        if let Ok(text) = std::str::from_utf8(pattern)
-            && matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
-            && (text.contains("[.") || text.contains("[="))
-        {
-            collating_rewritten = Some(rewrite_collating_elements(text, byte_locale)?);
-            syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
+            // Last rewrite: the other ones do not expect escapes in brackets.
+            if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
+                && (text.contains("[.") || text.contains("[="))
+            {
+                text = Cow::Owned(rewrite_collating_elements(&text, byte_locale)?);
+                syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
+            }
+            rewritten = Some(text);
         }
-        let pattern = collating_rewritten
-            .as_deref()
-            .map_or(pattern, str::as_bytes);
+        let pattern = rewritten.as_deref().map_or(raw_pattern, str::as_bytes);
 
         if config.regex_mode == RegexMode::Perl {
             // GNU grep supports `(?P<name>...)`.
@@ -469,8 +451,11 @@ impl CompiledPattern {
             }
         }
 
+        // The UTF-8 encoding rejects a pattern that is not valid UTF-8 (only -F
+        // lets one through), so match its bytes one by one.
+        let byte_pattern = byte_locale || std::str::from_utf8(pattern).is_err();
         let compile_with = |options| {
-            OnigRegex::compile(pattern, &syntax, options, regex_encoding(byte_locale)).map_err(
+            OnigRegex::compile(pattern, &syntax, options, regex_encoding(byte_pattern)).map_err(
                 |err| {
                     // A reversed range like `[b-a]` is ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS.
                     // GNU grep reports it simply as "Invalid range end" (no pattern
