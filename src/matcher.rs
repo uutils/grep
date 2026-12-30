@@ -453,7 +453,7 @@ impl CompiledPattern {
             ));
         }
 
-        if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern.as_bytes()) {
+        if config.regex_mode == RegexMode::Extended && has_invalid_interval(pattern.as_bytes()) {
             return Err(USimpleError::new(
                 2,
                 "Invalid content of \\{\\}".to_string(),
@@ -841,15 +841,29 @@ fn normalize_ere_repeats(pattern: &str) -> String {
     }
 }
 
-/// Whether the extended `pattern` has an empty interval `{}` after something it
-/// could repeat. GNU grep rejects it; a `{}` at the start of the pattern or of
-/// an alternative or group, or after `^`, is literal text.
-fn has_empty_interval(pattern: &[u8]) -> bool {
+/// Whether the extended `pattern` has an empty interval `{}`, or one with more
+/// than one comma such as `{1,2,3}`, after something it could repeat. GNU grep
+/// rejects both; a `{}` at the start of the pattern or of an alternative or
+/// group, or after `^`, is literal text.
+fn has_invalid_interval(pattern: &[u8]) -> bool {
     let mut i = 0;
     let mut after_atom = false;
     while i < pattern.len() {
         match pattern[i] {
             b'{' if after_atom && pattern.get(i + 1) == Some(&b'}') => return true,
+            b'{' if after_atom => {
+                // A run of digits and commas holding two or more commas, as in
+                // `{1,2,3}`, is never a valid interval.
+                let body = &pattern[i + 1..];
+                let len = body
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit() || **b == b',')
+                    .count();
+                if body[..len].iter().filter(|b| **b == b',').count() >= 2 {
+                    return true;
+                }
+                after_atom = true;
+            }
             b'\\' => {
                 i += 1;
                 if i < pattern.len() {

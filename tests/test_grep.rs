@@ -2778,7 +2778,20 @@ fn color_when_never_synonyms(#[values("no", "none", "NEVER", "tty", "if-tty", "A
 
 #[rstest]
 fn ere_empty_interval_is_error(
-    #[values("zq{}", "(zq){}", "[z]{}", "z*{}", r"\({}", r"a\.{}")] pattern: &str,
+    #[values(
+        "zq{}",
+        "(zq){}",
+        "[z]{}",
+        "z*{}",
+        r"\({}",
+        r"a\.{}",
+        "a{1,2,3}",
+        "a{1,2,}",
+        "a{1,2,3",
+        "(a){,,}",
+        "[a]{1,2,3}"
+    )]
+    pattern: &str,
 ) {
     let (_s, mut c) = ucmd();
     c.args(&["-E", pattern])
@@ -2792,11 +2805,11 @@ fn ere_empty_interval_is_error(
 // A brace that cannot start an interval stays literal.
 #[rstest]
 fn ere_brace_without_interval_is_literal(
-    #[values("zq{w", "{}", "x|{}", "({})", "zq\\{}")] pattern: &str,
+    #[values("zq{w", "{}", "x|{}", "({})", "zq\\{}", "a{1,x,3}", "a{1x,2,3}")] pattern: &str,
 ) {
     let (_s, mut c) = ucmd();
     c.args(&["-E", "-c", pattern])
-        .pipe_in("zq{w\nzq{}\n")
+        .pipe_in("zq{w\nzq{} a{1,x,3} a{1x,2,3}\n")
         .succeeds()
         .stdout_only("1\n");
 }
