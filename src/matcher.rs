@@ -348,7 +348,7 @@ impl CompiledPattern {
             ));
         }
 
-        if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern.as_bytes()) {
+        if config.regex_mode == RegexMode::Extended && has_invalid_interval(pattern.as_bytes()) {
             return Err(USimpleError::new(
                 2,
                 "Invalid content of \\{\\}".to_string(),
@@ -626,9 +626,9 @@ fn strip_leading_interval_repeat(pattern: &str) -> Option<&str> {
 
 /// Whether the extended `pattern` has an empty interval `{}`, or one with more
 /// than one comma such as `{1,2,3}`, after something it could repeat. GNU grep
-/// rejects both; a `{}` at the start of the pattern or of
-/// an alternative or group, or after `^`, is literal text.
-fn has_empty_interval(pattern: &[u8]) -> bool {
+/// rejects both; a `{}` at the start of the pattern or of an alternative or
+/// group, or after `^`, is literal text.
+fn has_invalid_interval(pattern: &[u8]) -> bool {
     let mut i = 0;
     let mut after_atom = false;
     while i < pattern.len() {
