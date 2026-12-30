@@ -89,6 +89,13 @@ fn gnu_buffer_anchors(#[case] args: &[&str]) {
 #[case(&["-E", "a{,2}b"], "b\nab\naab\naaab\n", "b\nab\naab\naaab\n")]
 // ERE backreference works on the Oniguruma path.
 #[case(&["-E", r"(....).*\1"], "beriberi\nhelloworld\n", "beriberi\n")]
+// A backslash is literal inside a bracket expression, except with -P.
+#[case(&[r"[\]"], "a\\b\nab\n", "a\\b\n")]
+#[case(&["-E", r"[\]"], "a\\b\nab\n", "a\\b\n")]
+#[case(&["-E", r"[\n]"], "a\\b\nn\nab\n", "a\\b\nn\n")]
+#[case(&["-o", r"[^\]*"], "a\\b\n", "a\nb\n")]
+#[case(&["-E", r"[\]x]"], "\\x]\n]x\n", "\\x]\n")]
+#[case(&["-P", r"[\]]"], "a\\b\nx]\n", "x]\n")]
 fn ere_metacharacters(#[case] args: &[&str], #[case] input: &str, #[case] expected: &str) {
     let (_s, mut c) = ucmd();
     c.args(args).pipe_in(input).succeeds().stdout_only(expected);
