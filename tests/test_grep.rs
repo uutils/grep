@@ -118,7 +118,7 @@ fn regex_syntax_errors_use_gnu_messages() {
             .ignore_stdin_write_error()
             .fails_with_code(2)
             .no_stdout()
-            .stderr_is(format!("grep: {message}\n"));
+            .stderr_is(format!("grep{}: {message}\n", std::env::consts::EXE_SUFFIX));
     }
 }
 
