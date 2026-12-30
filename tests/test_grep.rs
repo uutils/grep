@@ -88,7 +88,7 @@ fn ere_metacharacters(#[case] args: &[&str], #[case] input: &str, #[case] expect
 
 #[test]
 fn regex_syntax_errors_use_gnu_messages() {
-    let cases: [(&[&str], &str); 18] = [
+    let cases: [(&[&str], &str); 21] = [
         (&["[x"], "Unmatched [, [^, [:, [., or [="),
         (&["[[:alpha:]"], "Unmatched [, [^, [:, [., or [="),
         (&["a["], "Invalid regular expression"),
@@ -103,18 +103,22 @@ fn regex_syntax_errors_use_gnu_messages() {
         (&["x\\"], "Trailing backslash"),
         (&["-E", "x\\"], "Trailing backslash"),
         (&["x\\{1"], "Unmatched \\{"),
+        (&["x\\{"], "Unmatched \\{"),
+        (&["x\\{1000000\\}"], "Regular expression too big"),
         (&["x\\{a\\}"], "Invalid content of \\{\\}"),
         (&["\\(a\\)\\2"], "Invalid back reference"),
         (&["-E", "(a)\\2"], "Invalid back reference"),
         (&["[b-a]"], "Invalid range end"),
+        (&["-P", "[b-a]"], "Invalid range end"),
     ];
     for (args, message) in cases {
         let (_s, mut c) = ucmd();
         c.args(args)
             .pipe_in("x\n")
+            .ignore_stdin_write_error()
             .fails_with_code(2)
             .no_stdout()
-            .stderr_contains(message);
+            .stderr_is(format!("grep: {message}\n"));
     }
 }
 
@@ -692,9 +696,9 @@ fn collating_elements_context(#[case] args: &[&str], #[case] input: &str, #[case
 #[test]
 fn collating_symbol_error_shows_the_original_pattern() {
     let (_s, mut c) = ucmd();
-    c.args(&[r"[[.-.]]\{1000000\}"])
+    c.args(&[r"[[.-.]][[:foo:]]"])
         .fails_with_code(2)
-        .stderr_contains(r#""[[.-.]]\{1000000\}""#);
+        .stderr_contains(r#""[[.-.]][[:foo:]]""#);
 }
 
 #[rstest]

@@ -8,10 +8,10 @@ use memchr::memmem;
 use onig::{RegexOptions, Region, SearchOptions, Syntax, SyntaxBehavior, SyntaxOperator};
 use onig_sys::{
     ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, ONIGERR_END_PATTERN_AT_ESCAPE,
-    ONIGERR_END_PATTERN_WITH_UNMATCHED_PARENTHESIS, ONIGERR_INVALID_BACKREF,
-    ONIGERR_INVALID_REPEAT_RANGE_PATTERN, ONIGERR_MATCH_STACK_LIMIT_OVER,
+    ONIGERR_END_PATTERN_AT_LEFT_BRACE, ONIGERR_END_PATTERN_WITH_UNMATCHED_PARENTHESIS,
+    ONIGERR_INVALID_BACKREF, ONIGERR_INVALID_REPEAT_RANGE_PATTERN, ONIGERR_MATCH_STACK_LIMIT_OVER,
     ONIGERR_PREMATURE_END_OF_CHAR_CLASS, ONIGERR_RETRY_LIMIT_IN_MATCH_OVER,
-    ONIGERR_UNDEFINED_GROUP_REFERENCE, ONIGERR_UNMATCHED_CLOSE_PARENTHESIS,
+    ONIGERR_TOO_BIG_NUMBER_FOR_REPEAT_RANGE, ONIGERR_UNMATCHED_CLOSE_PARENTHESIS,
     OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding, OnigEncodingASCII, OnigEncodingUTF8,
 };
 use std::io;
@@ -22,6 +22,8 @@ use uucore::show_warning;
 
 const INVALID_RANGE_END: &str = "Invalid range end";
 const UNMATCHED_BRACKET: &str = "Unmatched [, [^, [:, [., or [=";
+const INVALID_INTERVAL: &str = "Invalid content of \\{\\}";
+const UNMATCHED_BRACE: &str = "Unmatched \\{";
 
 static ONIG_NEW_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -391,10 +393,7 @@ impl CompiledPattern {
         }
 
         if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern.as_bytes()) {
-            return Err(USimpleError::new(
-                2,
-                "Invalid content of \\{\\}".to_string(),
-            ));
+            return Err(USimpleError::new(2, INVALID_INTERVAL.to_string()));
         }
 
         let repeats_normalized =
@@ -658,15 +657,17 @@ fn onig_error_message(code: i32, info: *const onig_sys::OnigErrorInfo) -> String
     String::from_utf8_lossy(&buff[..len as usize]).into_owned()
 }
 
-/// GNU grep's message for an Oniguruma syntax error in a basic or extended
-/// pattern, or `None` when there is no known equivalent (and under `-P`, whose
-/// errors GNU takes from PCRE).
+/// GNU grep's message for an Oniguruma syntax error, or `None` when there is no
+/// known equivalent. Only a reversed range is translated under `-P`, whose other
+/// errors GNU takes from PCRE.
 fn gnu_syntax_error(code: i32, pattern: &str, mode: RegexMode) -> Option<&'static str> {
+    if code == ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS {
+        return Some(INVALID_RANGE_END);
+    }
     if !matches!(mode, RegexMode::Basic | RegexMode::Extended) {
         return None;
     }
     match code {
-        ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => Some(INVALID_RANGE_END),
         // A bracket opened at the very end of the pattern is reported
         // differently from one that is merely never closed.
         ONIGERR_PREMATURE_END_OF_CHAR_CLASS if bracket_opens_at_end(pattern.as_bytes()) => {
@@ -676,17 +677,18 @@ fn gnu_syntax_error(code: i32, pattern: &str, mode: RegexMode) -> Option<&'stati
         ONIGERR_END_PATTERN_WITH_UNMATCHED_PARENTHESIS => Some("Unmatched ( or \\("),
         ONIGERR_UNMATCHED_CLOSE_PARENTHESIS => Some("Unmatched ) or \\)"),
         ONIGERR_END_PATTERN_AT_ESCAPE => Some("Trailing backslash"),
-        ONIGERR_INVALID_BACKREF | ONIGERR_UNDEFINED_GROUP_REFERENCE => {
-            Some("Invalid back reference")
-        }
+        ONIGERR_INVALID_BACKREF => Some("Invalid back reference"),
+        ONIGERR_TOO_BIG_NUMBER_FOR_REPEAT_RANGE => Some("Regular expression too big"),
+        // `a\{`
+        ONIGERR_END_PATTERN_AT_LEFT_BRACE => Some(UNMATCHED_BRACE),
         ONIGERR_INVALID_REPEAT_RANGE_PATTERN if mode == RegexMode::Basic => {
             if pattern
                 .rsplit_once("\\{")
                 .is_some_and(|(_, tail)| tail.contains("\\}"))
             {
-                Some("Invalid content of \\{\\}")
+                Some(INVALID_INTERVAL)
             } else {
-                Some("Unmatched \\{")
+                Some(UNMATCHED_BRACE)
             }
         }
         _ => None,
