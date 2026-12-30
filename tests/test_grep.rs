@@ -1780,11 +1780,15 @@ fn binary_files_without_match_still_reports_count_and_missing_file() {
     let (scene, _) = ucmd();
     scene.fixtures.write_bytes("b", b"hit\0more\n");
     scene.fixtures.write("t", "hit\n");
+    // a match read before the NUL must not be counted either
+    scene.fixtures.write_bytes("m", b"hit\nx\0\n");
 
-    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
-    c.args(&["-I", "-c", "hit", "b"])
-        .fails_with_code(1)
-        .stdout_only("0\n");
+    for file in ["b", "m"] {
+        let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+        c.args(&["-I", "-c", "hit", file])
+            .fails_with_code(1)
+            .stdout_only("0\n");
+    }
 
     let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
     c.args(&["-I", "-c", "hit", "b", "t"])
