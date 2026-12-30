@@ -9,6 +9,7 @@ static UCMD_INIT: AtomicBool = AtomicBool::new(false);
 
 fn ucmd() -> (TestScenario, UCommand) {
     if !UCMD_INIT.swap(true, Ordering::Relaxed) {
+        // SAFETY: runs once; other test threads may read env concurrently (not strictly sound).
         unsafe { std::env::set_var("UUTESTS_BINARY_PATH", env!("CARGO_BIN_EXE_grep")) };
     }
 
@@ -52,6 +53,14 @@ fn bre_default_metacharacters(#[case] pattern: &str, #[case] input: &str, #[case
 )]
 // Leading `*` is literal in BRE.
 #[case("*foo", "*foo\nfoo\n**foo\n", "*foo\n**foo\n")]
+// `\s` and `\S` work as in ERE.
+#[case(r"\s", "a b\nxy\n\t\n", "a b\n\t\n")]
+#[case(r"\S", "  \na b\nxy\n", "a b\nxy\n")]
+#[case(r"\s\+", "a b\na  b\nab\n", "a b\na  b\n")]
+#[case(r"a\s\{2\}b", "a b\na  b\n", "a  b\n")]
+// The backslash is literal in a bracket expression or when escaped.
+#[case(r"[\s]", "s\n\\\n \n", "s\n\\\n")]
+#[case(r"\\s", "\\s\n \ns\n", "\\s\n")]
 fn bre_gnu_extensions(#[case] pattern: &str, #[case] input: &str, #[case] expected: &str) {
     let (_s, mut c) = ucmd();
     c.args(&[pattern])
@@ -103,9 +112,58 @@ fn backslash_in_bracket_is_literal(
 #[test]
 fn ere_invalid_pattern_is_error() {
     let (_s, mut c) = ucmd();
-    c.args(&["-E", "["])
+    c.args(&["-E", "[a"])
         .fails_with_code(2)
-        .stderr_contains("invalid pattern");
+        .stderr_contains("Unmatched [, [^, [:, [., or [=");
+}
+
+#[rstest]
+#[case::star("jo$*", "jo\njon\nx\n", "jo\njon\n")]
+#[case::only_star("q$*", "q\nqa\nx\n", "q\nqa\n")]
+#[case::plus("jo$+", "jo\njon\n", "jo\n")]
+#[case::interval_from_zero("jo${0,2}", "jo\njon\n", "jo\njon\n")]
+#[case::interval_from_one("jo${1,2}", "jo\njon\n", "jo\n")]
+#[case::several("jo$+*", "jo\njon\n", "jo\njon\n")]
+#[case::caret_inside("k^*m", "km\nk\n", "km\n")]
+#[case::escaped(r"\$*m", "$$m\nm\nk\n", "$$m\nm\n")]
+#[case::bracket("k[$*]", "k$\nk*\nk\n", "k$\nk*\n")]
+#[case::reversed_bounds("^{4,3}k", "{4,3}k\nk\n", "{4,3}k\n")]
+fn ere_repeat_after_anchor(#[case] pattern: &str, #[case] input: &str, #[case] expected: &str) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", pattern])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn ere_repeat_after_anchor_keeps_group_numbers() {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", r"q$*(a)\1"])
+        .pipe_in("qa\n")
+        .fails_with_code(1)
+        .no_output();
+}
+
+#[rstest]
+// The anchor is optional, so it does not matter where `jo` is.
+#[case::star("^*jo", "*", "jo\nxjo\n")]
+#[case::plus("(^+jo)", "+", "jo\n")]
+#[case::interval("^{2}jo", "{...}", "jo\n")]
+#[case::dollar("$?jo", "?", "jo\nxjo\n")]
+#[case::alternative("z|*jo", "*", "jo\nxjo\n")]
+#[case::group("(+jo)", "+", "jo\nxjo\n")]
+fn ere_repeat_at_start_is_ignored(
+    #[case] pattern: &str,
+    #[case] operator: &str,
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.args(&["-E", pattern])
+        .pipe_in("jo\nxjo\nk\n")
+        .succeeds()
+        .stdout_is(expected)
+        .stderr_contains(format!(": warning: {operator} at start of expression\n"));
 }
 
 #[test]
@@ -483,6 +541,39 @@ fn perl_regexp_duplicate_patterns() {
 }
 
 #[test]
+fn backtracking_limit_is_an_error_not_a_panic() {
+    // A catastrophic backtracking pattern with -P reports exceeded backtracking limit and exits 2.
+    // See: https://github.com/uutils/grep/issues/191
+    let input = format!("{}n\n", "m".repeat(45));
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-P", "((m+)*)+$"])
+        .pipe_in(input.as_str())
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("exceeded PCRE's backtracking limit")
+        .stderr_does_not_contain("panicked");
+
+    // File input reports filename and diagnostic.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write("bt", &input);
+    c.current_dir(scene.fixtures.subdir.as_path())
+        .args(&["-P", "((m+)*)+$", "bt"])
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("bt: exceeded PCRE's backtracking limit")
+        .stderr_does_not_contain("panicked");
+
+    // -q suppresses stdout and still fails with code 2.
+    let (_s, mut c) = ucmd();
+    c.args(&["-P", "-q", "((m+)*)+$"])
+        .pipe_in(input.as_str())
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_does_not_contain("panicked");
+}
+
+#[test]
 fn posix_character_classes() {
     let (_s, mut c) = ucmd();
     c.args(&["-E", "[[:digit:]]+"])
@@ -518,6 +609,109 @@ fn longest_match_semantics() {
         .pipe_in("\"x\"  \"y\"\n")
         .succeeds()
         .stdout_only("\"x\"\n\"y\"\n");
+}
+
+// The input has one character per line; `expected` lists the ones that match.
+#[rstest]
+#[case::letter("[[.q.]x]", "qx")]
+#[case::range("[[.x.]-[.z.]]", "xz")]
+#[case::hyphen("[[.-.]]", "-")]
+#[case::hyphen_in_the_middle("[q[.-.]x]", "qx-")]
+#[case::hyphen_starts_range("[z[.-.]-0]", "z-.0")]
+#[case::hyphen_ends_range("[+-[.-.]]", "-+")]
+#[case::hyphen_after_class("[^[:alnum:][.-.]_]", r"^][\+.")]
+#[case::caret("[[.^.]]", "^")]
+#[case::caret_negated("[^[.^.][:alnum:]]", r"-][\_+.")]
+#[case::caret_and_hyphen("[[.-.]^]", "-^")]
+#[case::closing_bracket("[[.].]]", "]")]
+#[case::closing_bracket_negated("[^[.].][:alnum:]]", r"-^[\_+.")]
+#[case::closing_bracket_twice("[][.].]]", "]")]
+#[case::closing_bracket_ends_range("[X-[.].]]", r"][\")]
+#[case::after_closing_bracket("[]q[.x.]]", "qx]")]
+#[case::opening_bracket("[[.[.]]", "[")]
+#[case::backslash(r"[[.\.]]", r"\")]
+#[case::literal_backslash(r"[\[.q.]]", r"q\")]
+#[case::dot("[[...]]", ".")]
+#[case::equivalence("[[=q=]x]", "qx")]
+#[case::equivalence_negated("[^[=^=][:alnum:]]", r"-][\_+.")]
+#[case::equivalence_carets("[[=^=][=^=]]", "^")]
+#[case::equivalence_caret_and_hyphen("[[=^=][=-=]]", "-^")]
+#[case::equivalence_hyphen_first("[[=-=]^]", "-^")]
+#[case::equivalence_closing_bracket("[[=]=]]", "]")]
+#[case::equivalence_backslash(r"[[=\=]]", r"\")]
+#[case::equivalence_equal_sign("[[===]q]", "q")]
+#[case::equivalence_before_last_hyphen("[[=q=]-]", "q-")]
+#[case::equivalence_after_first_hyphen("[-[=q=]]", "q-")]
+#[case::equivalence_after_negated_hyphen("[^-[=q=][:digit:]]", r"xz^][\_+.")]
+#[case::equivalence_after_range("[x-z[=q=]]", "qxz")]
+#[case::equivalence_and_symbol("[[=q=][.x.]]", "qx")]
+fn collating_elements_in_brackets(
+    #[values("-G", "-E")] mode: &str,
+    #[case] pattern: &str,
+    #[case] expected: &str,
+) {
+    let one_per_line =
+        |characters: &str| -> String { characters.chars().flat_map(|c| [c, '\n']).collect() };
+    let (_s, mut c) = ucmd();
+    c.args(&[mode, pattern])
+        .pipe_in(one_per_line(r"qxz-^][\_+.0"))
+        .succeeds()
+        .stdout_only(one_per_line(expected));
+}
+
+#[rstest]
+// `[[.[.]:alpha:]` is a bracket expression, followed by a literal `]`.
+#[case::not_a_class(&["[[.[.]:alpha:]]"], "p]\nq]\n", "p]\n")]
+#[case::equivalence_not_a_class(&["[[=[=]:alpha:]]"], "p]\nq]\n", "p]\n")]
+#[case::equivalence_multibyte(&["[[=é=]]"], "é\ne\n", "é\n")]
+#[case::equivalence_outside_bracket(&["[=q=]"], "q\n=\nx\n", "q\n=\n")]
+#[case::literal_after(&["[[.q.]]]"], "q]\nq\n", "q]\n")]
+#[case::escaped_bracket(&[r"\[[.q.]"], "[q\nq\n", "[q\n")]
+#[case::multibyte(&["[[.é.]]"], "é\ne\n", "é\n")]
+#[case::multibyte_range(&["[[.é.]-ë]"], "ê\ne\n", "ê\n")]
+#[case::fixed(&["-F", "[[.tab.]]"], "[[.tab.]]\ntab\n", "[[.tab.]]\n")]
+#[case::null_data(&["-z", "^[[.q.]$]$"], "$\0x\0q\0q\n\0", "$\0q\0")]
+fn collating_elements_context(#[case] args: &[&str], #[case] input: &str, #[case] expected: &str) {
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "en_US.UTF-8")
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn collating_symbol_error_shows_the_original_pattern() {
+    let (_s, mut c) = ucmd();
+    c.args(&[r"[[.-.]]\("])
+        .fails_with_code(2)
+        .stderr_contains(r#""[[.-.]]\(""#);
+}
+
+#[rstest]
+#[case::name("[[.tab.]]", "Invalid collation character")]
+#[case::empty("[[..]]", "Invalid collation character")]
+#[case::multibyte_in_c_locale("[[.é.]]", "Invalid collation character")]
+#[case::unclosed("[[.q]", "Unmatched [, [^, [:, [., or [=")]
+#[case::unclosed_bracket("[[.q.]", "Unmatched [, [^, [:, [., or [=")]
+#[case::reversed_range("[x-[.q.]]", "Invalid range end")]
+#[case::equivalence_name("[[=qx=]]", "Invalid collation character")]
+#[case::equivalence_empty("[[==]]", "Invalid collation character")]
+#[case::equivalence_multibyte_in_c_locale("[[=é=]]", "Invalid collation character")]
+#[case::equivalence_unclosed("[[=q]", "Unmatched [, [^, [:, [., or [=")]
+#[case::equivalence_starts_range("[[=q=]-x]", "Invalid range end")]
+#[case::equivalence_ends_range("[q-[=x=]]", "Invalid range end")]
+fn invalid_collating_element_is_error(
+    #[values("-G", "-E")] mode: &str,
+    #[case] pattern: &str,
+    #[case] message: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C")
+        .args(&[mode, pattern])
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains(format!(": {message}\n"));
 }
 
 #[test]
@@ -633,9 +827,9 @@ fn max_count() {
         .stderr_contains("grep: missing:");
 
     let (_s, mut c) = ucmd();
-    c.args(&["-m", "0", "-e", "["])
+    c.args(&["-m", "0", "-e", "[a"])
         .fails_with_code(2)
-        .stderr_contains("invalid pattern");
+        .stderr_contains("Unmatched [, [^, [:, [., or [=");
 
     // -A trailing context still printed after the cutoff.
     let (_s, mut c) = ucmd();
@@ -814,12 +1008,12 @@ fn inverted_empty_pattern_short_circuits() {
 
     // Pattern compilation fails before any input is read.
     let (_s, mut c) = ucmd();
-    c.args(&["-e", "", "-e", "[", "-v"])
+    c.args(&["-e", "", "-e", "[a", "-v"])
         .ignore_stdin_write_error()
         .pipe_in("a\n")
         .fails_with_code(2)
         .no_stdout()
-        .stderr_contains("invalid pattern");
+        .stderr_contains("Unmatched [, [^, [:, [., or [=");
 }
 
 #[test]
@@ -1956,6 +2150,36 @@ fn recursive_exclude_from_file() {
 }
 
 #[test]
+fn recursive_exclude_from_keeps_leading_whitespace() {
+    // Only trailing whitespace is trimmed from the exclude list, so a leading
+    // space is part of the file name and does not exclude the plain name.
+    let (scene, mut c) = ucmd();
+    scene.fixtures.mkdir_all("tree");
+    scene.fixtures.write("tree/a.txt", "grep me\n");
+    scene.fixtures.write("tree/ a.txt", "grep me\n");
+    scene.fixtures.write("excludes", " a.txt\n");
+
+    c.args(&["-r", "-l", "--exclude-from=excludes", "grep", "tree"])
+        .succeeds()
+        .stdout_contains("a.txt")
+        .stdout_does_not_contain(" a.txt");
+}
+
+#[test]
+fn recursive_exclude_from_trims_trailing_whitespace() {
+    let (scene, mut c) = ucmd();
+    scene.fixtures.mkdir_all("tree");
+    scene.fixtures.write("tree/a.txt", "grep me\n");
+    scene.fixtures.write("tree/b.log", "grep me\n");
+    scene.fixtures.write("excludes", "a.txt  \n");
+
+    c.args(&["-r", "-l", "--exclude-from=excludes", "grep", "tree"])
+        .succeeds()
+        .stdout_contains("b.log")
+        .stdout_does_not_contain("a.txt");
+}
+
+#[test]
 fn exclude_from_dash_reads_standard_input() {
     // GNU grep reads the exclude list from standard input when the operand is
     // `-`; uu_grep used to look for a file literally named `-`.
@@ -2592,6 +2816,27 @@ fn ere_brace_without_interval_is_literal(
         .stdout_only("1\n");
 }
 
+#[rstest]
+#[case::closing(&[r"a[\]$"], "a\\\na\n", "a\\\n")]
+#[case::not_newline(&[r"[\n]"], "\\\nn\nx\n", "\\\nn\n")]
+#[case::range_start(&[r"[a\-z]"], "a\nm\n-\n", "a\nm\n")]
+#[case::negated(&[r"^[^\]$"], "\\\nk\n", "k\n")]
+#[case::after_bracket(&[r"^[]\]$"], "\\\n]\nk\n", "\\\n]\n")]
+#[case::null_data(&["-z", r"a[\]$"], "a\\", "a\\\0")]
+fn bracket_backslash_is_literal(
+    #[values("-G", "-E")] mode: &str,
+    #[case] args: &[&str],
+    #[case] input: &str,
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.arg(mode)
+        .args(args)
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(expected);
+}
+
 #[test]
 fn ere_trailing_backslash_is_error() {
     // A trailing backslash does not panic during interval inspection.
@@ -2601,6 +2846,85 @@ fn ere_trailing_backslash_is_error() {
         .ignore_stdin_write_error()
         .fails_with_code(2)
         .no_stdout();
+}
+
+// A byte that does not start a valid character is not a character, so nothing
+// matches it. The input also has truncated sequences, inside and at the end of a line.
+#[rstest]
+#[case::dot(&["z.z"], b"z\xe4\xb8\xadz\n")]
+#[case::not_space(&["-E", r"z\Sz"], b"z\xe4\xb8\xadz\n")]
+#[case::not_space_basic(&["-G", r"z\Sz"], b"z\xe4\xb8\xadz\n")]
+#[case::negated_bracket(&["z[^a]z"], b"z\xe4\xb8\xadz\n")]
+#[case::perl(&["-P", "z.z"], b"z\xe4\xb8\xadz\n")]
+#[case::after_truncated(&["-o", ".z"], b"\xe4\xb8\xadz\n")]
+#[case::whole_line(&["-v", "-x", "--regexp=.*"], b"z\xffz\nz\xc0\x80z\nz\xe4z\nq\xe4\xb8\n")]
+fn invalid_utf8_is_not_a_character(#[case] args: &[&str], #[case] expected: &[u8]) {
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write_bytes(
+        "in",
+        b"ok\nz\xffz\nz\xc0\x80z\nz\xe4z\nz\xe4\xb8\xadz\nq\xe4\xb8\n",
+    );
+    c.env("LC_ALL", "C.UTF-8")
+        .arg("-a")
+        .args(args)
+        .arg("in")
+        .succeeds()
+        .stdout_only_bytes(expected);
+}
+
+#[rstest]
+#[case::line_start(&["^b"], "")]
+#[case::line_end(&["a$"], "")]
+#[case::buffer_start(&[r"\`b"], "")]
+#[case::buffer_end(&[r"a\'"], "")]
+#[case::record_end(&["-z", "a$"], "")]
+#[case::lookbehind(&["-P", "(?<=.)b"], "")]
+#[case::word_start(&["-o", "-P", r"\bb"], "b\n")]
+#[case::first_run(&["-o", "^a.*"], "a\n")]
+#[case::last_run(&["-o", ".*b$"], "b\n")]
+fn assertions_next_to_invalid_utf8(#[case] args: &[&str], #[case] expected: &str) {
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .arg("-a")
+        .args(args)
+        .pipe_in(&b"a\xffb\n"[..]);
+    if expected.is_empty() {
+        c.fails_with_code(1).no_output();
+    } else {
+        c.succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
+fn only_matching_on_many_invalid_utf8_bytes_stays_linear() {
+    // Looking each match up from the first run again would take minutes.
+    let runs = 200_000;
+    let input = b"a\xff".repeat(runs);
+    let expected = "a\n".repeat(runs);
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["-a", "-o", "a"])
+        .pipe_in(input.clone())
+        .succeeds()
+        .stdout_only(&expected);
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["-a", "-o", "-e", "a", "-e", "b"])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only(&expected);
+}
+
+#[test]
+fn ascii_and_utf8_lines_around_invalid_lines_keep_their_matches() {
+    // Lines with and without invalid bytes, ASCII and multibyte, in one input.
+    let input = &b"abc\nz\xffz\ncaf\xc3\xa9 z.z\nz\xc3\xa9z\nxyz\n"[..];
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["-a", "-n", "z.z"])
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only("3:caf\u{e9} z.z\n4:z\u{e9}z\n");
 }
 
 #[cfg(unix)]
@@ -2709,6 +3033,56 @@ fn only_matching_empty_match_does_not_split_utf8() {
         ));
 }
 
+#[test]
+fn byte_locales_match_single_bytes() {
+    // An empty match advances one byte, so the second byte of `é` is still tried.
+    for locale in ["C", "POSIX"] {
+        let (_s, mut c) = ucmd();
+        c.env("LC_ALL", locale)
+            .args(&["-ob", r"x*\|[^ü]"])
+            .pipe_in("é\n")
+            .succeeds()
+            .stdout_only_bytes(&b"1:\xa9\n"[..]);
+    }
+
+    // In C and POSIX every byte is a character, so `.` matches one byte of `é`.
+    for locale in ["C", "POSIX"] {
+        let (_s, mut c) = ucmd();
+        c.env("LC_ALL", locale)
+            .env("LC_CTYPE", "C.UTF-8")
+            .env("LANG", "C.UTF-8")
+            .args(&["-o", "caf."])
+            .pipe_in("caf\u{e9}\n")
+            .succeeds()
+            .stdout_only_bytes(&b"caf\xc3\n"[..]);
+
+        let (_s, mut c) = ucmd();
+        c.env("LC_ALL", "")
+            .env("LC_CTYPE", locale)
+            .env("LANG", "C.UTF-8")
+            .args(&["-o", "caf."])
+            .pipe_in("caf\u{e9}\n")
+            .succeeds()
+            .stdout_only_bytes(&b"caf\xc3\n"[..]);
+    }
+
+    // With no C/POSIX setting the pattern is still matched as UTF-8.
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["-o", "caf."])
+        .pipe_in("caf\u{e9}\n")
+        .succeeds()
+        .stdout_only("caf\u{e9}\n");
+
+    // `-w` looks at the byte after the match: \xc3 is not a word character in C.
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C")
+        .args(&["-c", "-w", "caf"])
+        .pipe_in("caf\u{e9}\n")
+        .succeeds()
+        .stdout_only("1\n");
+}
+
 // A pattern is matched against the operand as written and against paths
 // relative to it; one with a slash must match that whole path.
 #[rstest]
@@ -2778,4 +3152,110 @@ fn files_without_match_with_nothing_selectable() {
         .fails_with_code(2)
         .stdout_is("trees.txt\n")
         .stderr_contains("missing.txt: ");
+}
+
+#[test]
+fn null_data_anchors_are_record_anchors() {
+    // (options, pattern, record, whether the record matches)
+    let cases: &[(&[&str], &str, &str, bool)] = &[
+        (&[], "^two", "one\ntwo\n", false),
+        (&[], "one$", "one\ntwo\n", false),
+        (&["-E"], "one$", "one\ntwo\n", false),
+        (&["-P"], "one$", "one\ntwo\n", false),
+        (&[], "^beta", "alpha\nbeta\n", false),
+        (&["-E"], "alpha$", "alpha\nbeta\n", false),
+        (&[], "beta$", "alpha\nbeta\n", false),
+        (&["-E"], "beta$", "alpha\nbeta\n", false),
+        (&["-P"], "beta$", "alpha\nbeta\n", false),
+        (&[], "^alpha", "alpha\nbeta", true),
+        (&["-E"], "^alpha", "alpha\nbeta", true),
+        (&["-P"], "^alpha", "alpha\nbeta", true),
+        (&[], "beta$", "alpha\nbeta", true),
+        (&["-E"], "beta$", "alpha\nbeta", true),
+        (&["-P"], "beta$", "alpha\nbeta", true),
+        // A newline in the record is ordinary data.
+        (&[], "\n$", "alpha\nbeta\n", true),
+        // Escaped and bracketed dollars stay literal.
+        (&[], r"foo\$bar", "foo$bar", true),
+        (&[], "foo[$]bar", "foo$bar", true),
+        (&[], "[^$]", "x", true),
+        (&[], "[]$]", "$", true),
+        (&["-E"], "[[:alpha:]$]", "$", true),
+        (&["-P"], r"[\]$]", "$", true),
+        (&["-P"], r"[\]$]", "]", true),
+        (&["-P"], "[^$]", "x", true),
+        (&["-P"], "[[:alpha:]$]", "$", true),
+        (&["-F"], "foo$", "foo$", true),
+        // In BRE, `$` is an anchor only at the end or before `\)` or `\|`.
+        (&[], "foo$bar", "foo$bar", true),
+        (&[], r"\(beta$\)", "alpha\nbeta", true),
+        (&[], r"foo$\|bar", "foo", true),
+        // `\Q...\E` is literal text, `$` included.
+        (&["-P"], r"\Qa$\E", "a$", true),
+        (&["-P"], r"\Qa$\E", "a", false),
+        (&["-P"], r"\Qa$b", "a$b", true),
+        (&["-P"], r"\Qa\E$", "a", true),
+        (&["-P"], r"\Qa\E$", "a\n", false),
+        // The pattern is not ASCII-only.
+        (&[], "café$", "café", true),
+        (&["-E"], "café$", "café\n", false),
+        (&["-P"], "café$", "café", true),
+        // `\A`, `\Z` and `\z` are plain letters outside -P, as in GNU grep.
+        (&[], r"a\z", "az", true),
+        (&["-E"], r"a\Z", "aZ", true),
+        (&[], r"\A", "ab", false),
+        (&["-P"], r"a\z", "xa", true),
+    ];
+    for (options, pattern, record, matches) in cases {
+        let (_s, mut c) = ucmd();
+        c.args(&["-z", "-c"])
+            .args(options)
+            .arg(pattern)
+            .pipe_in(format!("{record}\0"));
+        if *matches {
+            c.succeeds().stdout_only("1\n");
+        } else {
+            c.fails_with_code(1).stdout_only("0\n");
+        }
+    }
+
+    // Trailing backslash and unclosed PCRE bracket are errors.
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-c", "foo\\"]).fails_with_code(2);
+
+    let (_s, mut c) = ucmd();
+    c.args(&["-z", "-P", "[abc$"]).fails_with_code(2);
+}
+
+#[test]
+fn exclude_dir_does_not_apply_to_implicit_cwd() {
+    // `-r` with no file operand searches the implicit "."; GNU never
+    // matches it against --exclude-dir. An explicit "." operand is
+    // still subject to exclusion.
+    let (scene, _) = ucmd();
+    scene.fixtures.mkdir_all("flat/.hidden");
+    scene.fixtures.write("flat/.hidden/h.txt", "grep me\n");
+    scene.fixtures.write("flat/only.txt", "grep me\n");
+
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.current_dir(scene.fixtures.plus("flat"))
+        .args(&["-r", "--exclude-dir=.*", "grep"])
+        .succeeds()
+        .stdout_only("only.txt:grep me\n");
+
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.current_dir(scene.fixtures.plus("flat"))
+        .args(&["-r", "--exclude-dir=.", "grep"])
+        .succeeds()
+        .stdout_contains(format!(
+            ".hidden{}h.txt:grep me\n",
+            std::path::MAIN_SEPARATOR
+        ))
+        .stdout_contains("only.txt:grep me\n");
+
+    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
+    c.current_dir(scene.fixtures.plus("flat"))
+        .args(&["-r", "--exclude-dir=.", "grep", "."])
+        .fails_with_code(1)
+        .no_output();
 }
