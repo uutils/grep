@@ -904,6 +904,51 @@ fn empty_pattern_file_does_not_open_input(#[values("-G", "-E", "-F")] syntax: &s
         .no_output();
 }
 
+#[rstest]
+fn fixed_pattern_file_may_hold_invalid_utf8(
+    #[values("C", "C.UTF-8")] locale: &str,
+    #[values(&b"\xff"[..], &b"\x80"[..], &b"caf\xe9"[..])] pattern: &[u8],
+) {
+    // -F matches bytes, so a pattern file need not be valid UTF-8.
+    let (scene, mut c) = ucmd();
+    let line = [b"a ", pattern, b" b\n"].concat();
+    scene
+        .fixtures
+        .write_bytes("pats", &[pattern, b"\n"].concat());
+    scene
+        .fixtures
+        .write_bytes("input", &[&line[..], b"zz\n"].concat());
+    c.env("LC_ALL", locale)
+        .args(&["-aF", "-f", "pats", "input"])
+        .succeeds()
+        .stdout_only_bytes(&line);
+
+    scene
+        .cmd(env!("CARGO_BIN_EXE_grep"))
+        .env("LC_ALL", locale)
+        .args(&["-aiF", "-f", "pats", "input"])
+        .succeeds()
+        .stdout_only_bytes(&line);
+}
+
+#[test]
+fn regex_pattern_file_must_be_valid_utf8() {
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write_bytes("pats", b"\xff\n");
+    c.args(&["-f", "pats"])
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains(": pats: stream did not contain valid UTF-8\n");
+
+    scene
+        .cmd(env!("CARGO_BIN_EXE_grep"))
+        .args(&["-f", "-", "pats"])
+        .pipe_in(b"\xff\n".to_vec())
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains(": (standard input): stream did not contain valid UTF-8\n");
+}
+
 #[test]
 fn empty_pattern_file_matches_nothing() {
     // An empty pattern list matches no line, so grep exits without reading its

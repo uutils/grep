@@ -11,6 +11,7 @@ use onig_sys::{
     ONIGERR_PREMATURE_END_OF_CHAR_CLASS, ONIGERR_RETRY_LIMIT_IN_MATCH_OVER,
     OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding, OnigEncodingASCII, OnigEncodingUTF8,
 };
+use std::borrow::Cow;
 use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -107,8 +108,14 @@ impl<'a> Matcher<'a> {
         let whole_line = [(0, line.len())];
         let split = self.split_at_invalid_utf8(line);
         let segments = split.as_deref().unwrap_or(&whole_line);
-        let mut iter = MatchIter::new(&self.patterns, line, segments, self.byte_locale)
-            .map_err(|e| self.to_io_error(e))?;
+        let mut iter = MatchIter::new(
+            &self.patterns,
+            line,
+            &whole_line,
+            segments,
+            self.byte_locale,
+        )
+        .map_err(|e| self.to_io_error(e))?;
         while let Some((start, end)) = iter.next_match().map_err(|e| self.to_io_error(e))? {
             any_seen = true;
             // Drop matches that don't span the whole line if `-x` was requested.
@@ -151,7 +158,7 @@ impl<'a> Matcher<'a> {
             let split = self.split_at_invalid_utf8(line);
             let segments = split.as_deref().unwrap_or(&whole_line);
             for p in &self.patterns {
-                if p.is_match(line, segments)
+                if p.is_match(line, p.segments(&whole_line, segments))
                     .map_err(|e| self.to_io_error(e))?
                 {
                     return Ok((!self.config.invert_match).then(Vec::new));
@@ -259,6 +266,7 @@ impl<'a> MatchIter<'a> {
     fn new(
         patterns: &'a [CompiledPattern],
         line: &'a [u8],
+        whole_line: &'a [Segment],
         segments: &'a [Segment],
         byte_locale: bool,
     ) -> Result<Self, MatchError> {
@@ -267,7 +275,7 @@ impl<'a> MatchIter<'a> {
             let mut c = Cursor {
                 pattern,
                 line,
-                segments,
+                segments: pattern.segments(whole_line, segments),
                 byte_locale,
                 offset: 0,
                 pending: None,
@@ -398,15 +406,15 @@ fn utf8_char_step(line: &[u8], start: usize) -> usize {
 /// are not valid UTF-8: an ASCII byte can never be part of a multi-byte sequence,
 /// so its presence is unambiguous. In the regex modes we also require that no
 /// byte could ever act as a metacharacter; under `-F` the text is literal as-is.
-fn plain_literal(pattern: &str, ignore_case: bool, mode: RegexMode) -> Option<Vec<u8>> {
+fn plain_literal(pattern: &[u8], ignore_case: bool, mode: RegexMode) -> Option<Vec<u8>> {
     if ignore_case || pattern.is_empty() || !pattern.is_ascii() {
         return None;
     }
     // Every byte that carries special meaning in any of our regex syntaxes.
     // A needle without these reads the same as a literal in Basic/Extended/Perl.
     const SPECIAL: &[u8] = b".*[]^$\\+?{}()|";
-    let plain = mode == RegexMode::Fixed || !pattern.bytes().any(|b| SPECIAL.contains(&b));
-    plain.then(|| pattern.as_bytes().to_vec())
+    let plain = mode == RegexMode::Fixed || !pattern.iter().any(|b| SPECIAL.contains(b));
+    plain.then(|| pattern.to_vec())
 }
 
 struct CompiledPattern {
@@ -416,10 +424,12 @@ struct CompiledPattern {
     /// entire haystack to find the longest. This makes it unsuitable for searching,
     /// but it's perfect for a second, anchored match pass for POSIX semantics.
     longest_anchored: OnigRegex,
+    /// The pattern is not valid UTF-8, so it is matched byte by byte.
+    byte_pattern: bool,
 }
 
 impl CompiledPattern {
-    fn compile(raw_pattern: &str, config: &Config, byte_locale: bool) -> UResult<Self> {
+    fn compile(raw_pattern: &[u8], config: &Config, byte_locale: bool) -> UResult<Self> {
         let pattern = raw_pattern;
         let mut syntax = *match config.regex_mode {
             RegexMode::Fixed => Syntax::asis(),
@@ -445,7 +455,7 @@ impl CompiledPattern {
         }
 
         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
-            && has_confusing_bracket(pattern.as_bytes())
+            && has_confusing_bracket(pattern)
         {
             return Err(USimpleError::new(
                 2,
@@ -453,33 +463,37 @@ impl CompiledPattern {
             ));
         }
 
-        if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern.as_bytes()) {
+        if config.regex_mode == RegexMode::Extended && has_empty_interval(pattern) {
             return Err(USimpleError::new(
                 2,
                 "Invalid content of \\{\\}".to_string(),
             ));
         }
 
-        let repeats_normalized =
-            (config.regex_mode == RegexMode::Extended).then(|| normalize_ere_repeats(pattern));
-        let pattern = repeats_normalized.as_deref().unwrap_or(pattern);
-
-        let null_data_normalized = if config.null_data {
-            Some(normalize_null_data_dollar(pattern, config.regex_mode))
-        } else {
-            None
-        };
-        let pattern = null_data_normalized.as_deref().unwrap_or(pattern);
-
-        // Last rewrite: the other ones do not expect escapes in brackets.
-        let mut collating_rewritten = None;
-        if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
-            && (pattern.contains("[.") || pattern.contains("[="))
-        {
-            collating_rewritten = Some(rewrite_collating_elements(pattern, byte_locale)?);
-            syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
+        // Only the regex modes rewrite the pattern, and theirs is always text.
+        // -F takes the bytes as they are.
+        let mut rewritten = None;
+        if config.regex_mode != RegexMode::Fixed {
+            let mut text = Cow::Borrowed(
+                std::str::from_utf8(raw_pattern)
+                    .map_err(|_| USimpleError::new(2, "pattern must be valid UTF-8"))?,
+            );
+            if config.regex_mode == RegexMode::Extended {
+                text = Cow::Owned(normalize_ere_repeats(&text));
+            }
+            if config.null_data {
+                text = Cow::Owned(normalize_null_data_dollar(&text, config.regex_mode));
+            }
+            // Last rewrite: the other ones do not expect escapes in brackets.
+            if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
+                && (text.contains("[.") || text.contains("[="))
+            {
+                text = Cow::Owned(rewrite_collating_elements(&text, byte_locale)?);
+                syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_BACKSLASH_ESCAPE_IN_CC);
+            }
+            rewritten = Some(text);
         }
-        let pattern = collating_rewritten.as_deref().unwrap_or(pattern);
+        let pattern = rewritten.as_deref().map_or(raw_pattern, str::as_bytes);
 
         if config.regex_mode == RegexMode::Perl {
             // GNU grep supports `(?P<name>...)`.
@@ -512,8 +526,12 @@ impl CompiledPattern {
             }
         }
 
+        // The UTF-8 encoding rejects a pattern that is not valid UTF-8 (only -F
+        // lets one through), so match its bytes one by one.
+        let invalid_utf8 = std::str::from_utf8(pattern).is_err();
+        let byte_pattern = byte_locale || invalid_utf8;
         let compile_with = |options| {
-            OnigRegex::compile(pattern, &syntax, options, regex_encoding(byte_locale)).map_err(
+            OnigRegex::compile(pattern, &syntax, options, regex_encoding(byte_pattern)).map_err(
                 |err| {
                     // A reversed range like `[b-a]` is ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS.
                     // GNU grep reports it simply as "Invalid range end" (no pattern
@@ -525,7 +543,11 @@ impl CompiledPattern {
                         {
                             UNMATCHED_BRACKET.to_string()
                         }
-                        _ => format!("invalid pattern \"{raw_pattern}\": {}", err.message),
+                        _ => format!(
+                            "invalid pattern \"{}\": {}",
+                            String::from_utf8_lossy(raw_pattern),
+                            err.message
+                        ),
                     };
                     USimpleError::new(2, message)
                 },
@@ -537,7 +559,14 @@ impl CompiledPattern {
         Ok(Self {
             leftmost,
             longest_anchored,
+            byte_pattern: invalid_utf8,
         })
+    }
+
+    /// The parts of a line to search: only its valid UTF-8, unless the pattern
+    /// itself holds invalid bytes to find.
+    fn segments<'a>(&self, whole_line: &'a [Segment], valid: &'a [Segment]) -> &'a [Segment] {
+        if self.byte_pattern { whole_line } else { valid }
     }
 
     /// Find the leftmost match in `segment` starting at or after `offset`.
@@ -598,12 +627,11 @@ unsafe impl Sync for OnigRegex {}
 
 impl OnigRegex {
     fn compile(
-        pattern: &str,
+        pattern: &[u8],
         syntax: &Syntax,
         options: RegexOptions,
         encoding: OnigEncoding,
     ) -> Result<Self, OnigError> {
-        let pattern = pattern.as_bytes();
         let mut raw = null_mut();
         let mut error = onig_sys::OnigErrorInfo {
             enc: null_mut(),
@@ -1179,7 +1207,7 @@ mod tests {
     }
 
     fn lit(p: &str, ic: bool, mode: RegexMode) -> Option<Vec<u8>> {
-        plain_literal(p, ic, mode)
+        plain_literal(p.as_bytes(), ic, mode)
     }
 
     #[test]
