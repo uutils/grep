@@ -3212,6 +3212,51 @@ fn null_data_anchors_are_record_anchors() {
     c.args(&["-z", "-P", "[abc$"]).fails_with_code(2);
 }
 
+// GNU grep prints one line naming the unknown option (`unrecognized option
+// '--frobnicate'` for a long one, `invalid option -- 'j'` for a short one,
+// quoting the whole argument as typed), then the usage and help lines, and
+// exits 2 (#214).
+#[test]
+fn unknown_option_diagnostic() {
+    let (_s, mut c) = ucmd();
+    c.args(&["--no-such-flag-here", "q"])
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("grep: unrecognized option '--no-such-flag-here'")
+        .stderr_contains("Usage: grep [OPTION]... PATTERNS [FILE]...")
+        .stderr_contains("Try 'grep --help' for more information.");
+}
+
+#[test]
+fn unknown_option_diagnostic_short_and_value() {
+    let (_s, mut c) = ucmd();
+    c.args(&["-j", "q"])
+        .fails_with_code(2)
+        .stderr_contains("grep: invalid option -- 'j'");
+    let (_s, mut c) = ucmd();
+    c.args(&["--no-such-flag-here=1", "q"])
+        .fails_with_code(2)
+        .stderr_contains("grep: unrecognized option '--no-such-flag-here=1'");
+}
+
+#[test]
+fn unknown_option_diagnostic_in_a_short_cluster() {
+    let (_s, mut c) = ucmd();
+    c.args(&["-qj", "q"])
+        .fails_with_code(2)
+        .stderr_contains("grep: invalid option -- 'j'");
+}
+
+#[test]
+fn unknown_option_diagnostic_names_the_option_not_a_pattern() {
+    // `-e` takes `--frob=x` as its pattern; the unknown option is the later `--frob`.
+    let (_s, mut c) = ucmd();
+    c.args(&["-e", "--frob=x", "--frob"])
+        .fails_with_code(2)
+        .stderr_contains("grep: unrecognized option '--frob'")
+        .stderr_str_check(|stderr| !stderr.contains("--frob=x"));
+}
+
 #[test]
 fn exclude_dir_does_not_apply_to_implicit_cwd() {
     // `-r` with no file operand searches the implicit "."; GNU never
