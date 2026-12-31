@@ -932,6 +932,22 @@ fn fixed_pattern_file_may_hold_invalid_utf8(
 }
 
 #[test]
+fn regex_pattern_file_must_be_valid_utf8() {
+    let (scene, mut c) = ucmd();
+    scene.fixtures.write_bytes("pats", b"\xff\n");
+    c.args(&["-f", "pats"])
+        .fails_with_code(2)
+        .stderr_only("grep: pats: stream did not contain valid UTF-8\n");
+
+    scene
+        .cmd(env!("CARGO_BIN_EXE_grep"))
+        .args(&["-f", "-", "pats"])
+        .pipe_in(b"\xff\n".to_vec())
+        .fails_with_code(2)
+        .stderr_only("grep: (standard input): stream did not contain valid UTF-8\n");
+}
+
+#[test]
 fn empty_pattern_file_matches_nothing() {
     // An empty pattern list matches no line, so grep exits without reading its
     // inputs; the harness's write to stdin races grep's exit and may fail with EPIPE.
