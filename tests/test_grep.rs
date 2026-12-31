@@ -3240,6 +3240,24 @@ fn unknown_option_diagnostic_short_and_value() {
 }
 
 #[test]
+fn unknown_option_diagnostic_in_a_short_cluster() {
+    let (_s, mut c) = ucmd();
+    c.args(&["-qj", "q"])
+        .fails_with_code(2)
+        .stderr_contains("grep: invalid option -- 'j'");
+}
+
+#[test]
+fn unknown_option_diagnostic_names_the_option_not_a_pattern() {
+    // `-e` takes `--frob=x` as its pattern; the unknown option is the later `--frob`.
+    let (_s, mut c) = ucmd();
+    c.args(&["-e", "--frob=x", "--frob"])
+        .fails_with_code(2)
+        .stderr_contains("grep: unrecognized option '--frob'")
+        .stderr_str_check(|stderr| !stderr.contains("--frob=x"));
+}
+
+#[test]
 fn exclude_dir_does_not_apply_to_implicit_cwd() {
     // `-r` with no file operand searches the implicit "."; GNU never
     // matches it against --exclude-dir. An explicit "." operand is

@@ -150,12 +150,8 @@ pub struct Config<'a> {
     pub color_config: ColorConfig<'a>,
 }
 
-/// GNU grep's diagnostic for an option it does not know: the long form is
-/// `grep: unrecognized option '--frobnicate'`, a short one names the first flag
-/// of the cluster, `grep: invalid option -- 'j'`, then the usage and help
-/// lines. The "grep: " prefix is written here — not taken from argv[0] —
-/// because on Windows the invoked binary is `grep.exe` and GNU grep never
-/// varies its own name in diagnostics.
+/// GNU grep's diagnostic for an option it does not know: the option, the usage and the
+/// help lines, behind a fixed "grep: " prefix that does not follow argv[0].
 fn unknown_option_diagnostic(arg: &str) -> String {
     let option = if let Some(long) = arg.strip_prefix("--") {
         format!("unrecognized option '--{long}'")
@@ -169,6 +165,17 @@ fn unknown_option_diagnostic(arg: &str) -> String {
     format!(
         "grep: {option}\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n"
     )
+}
+
+/// The argument clap rejected as unknown, when that is why it failed.
+fn unknown_arg(err: &clap::Error) -> Option<String> {
+    if err.kind() != clap::error::ErrorKind::UnknownArgument {
+        return None;
+    }
+    match err.get(clap::error::ContextKind::InvalidArg) {
+        Some(clap::error::ContextValue::String(arg)) => Some(arg.clone()),
+        _ => None,
+    }
 }
 
 /// A file named by `-f` or `--exclude-from` that cannot be read is a usage
@@ -197,41 +204,30 @@ fn read_pattern_file(path: &OsStr) -> UResult<String> {
 #[uucore::main(no_signals)]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let args: Vec<_> = expand_num_shorthand(args).into_iter().collect();
-    // An unknown option gets GNU grep's own diagnostic: one line naming the
-    // option, then the usage and help lines, exit status 2 (#214). Everything
-    // else keeps the general clap handling.
+    // An unknown option gets GNU grep's own diagnostic, exit status 2 (#214); everything else
+    // keeps the general clap handling.
     let matches = match uu_app().try_get_matches_from(args.iter().cloned()) {
         Ok(matches) => matches,
-        Err(err) if err.kind() == clap::error::ErrorKind::UnknownArgument => {
-            match err.get(clap::error::ContextKind::InvalidArg) {
-                Some(clap::error::ContextValue::String(arg)) => {
-                    // clap reports a long option shorn of its `=value`; GNU
-                    // quotes the whole argument as typed.
-                    let full = if arg.starts_with("--") {
+        Err(err) if let Some(arg) = unknown_arg(&err) => {
+            // clap names a long option without its `=value`; GNU grep quotes the whole
+            // argument as typed. The option itself comes before a same-named `=value`.
+            let full = if arg.starts_with("--") {
+                args.iter()
+                    .map(std::ffi::OsStr::new)
+                    .find(|a| *a == arg.as_str())
+                    .or_else(|| {
                         args.iter()
                             .map(std::ffi::OsStr::new)
-                            .find_map(|a| {
-                                let a = a.to_string_lossy();
-                                a.starts_with(arg.as_str()).then(|| a.into_owned())
-                            })
-                            .unwrap_or_else(|| arg.clone())
-                    } else {
-                        arg.clone()
-                    };
-                    // The diagnostic is written by hand with grep's own
-                    // "grep: " prefix, the way the rest of grep's messages
-                    // are, so it stays "grep:" on Windows too, where
-                    // argv[0]-derived util_name() would say "grep.exe:".
-                    // ExitCode(2) prints nothing more and sets the status.
-                    eprint!("{}", unknown_option_diagnostic(&full));
-                    return Err(ExitCode::new(2));
-                }
-                _ => uucore::clap_localization::handle_clap_result_with_exit_code(
-                    uu_app(),
-                    args.iter().cloned(),
-                    2,
-                )?,
-            }
+                            .find(|a| a.to_string_lossy().starts_with(&format!("{arg}=")))
+                    })
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| arg.clone())
+            } else {
+                arg
+            };
+            // Written by hand for the fixed "grep: " prefix; ExitCode(2) prints nothing more.
+            eprint!("{}", unknown_option_diagnostic(&full));
+            return Err(ExitCode::new(2));
         }
         Err(_) => uucore::clap_localization::handle_clap_result_with_exit_code(
             uu_app(),
