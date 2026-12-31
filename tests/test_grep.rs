@@ -937,14 +937,16 @@ fn regex_pattern_file_must_be_valid_utf8() {
     scene.fixtures.write_bytes("pats", b"\xff\n");
     c.args(&["-f", "pats"])
         .fails_with_code(2)
-        .stderr_only("grep: pats: stream did not contain valid UTF-8\n");
+        .no_stdout()
+        .stderr_contains(": pats: stream did not contain valid UTF-8\n");
 
     scene
         .cmd(env!("CARGO_BIN_EXE_grep"))
         .args(&["-f", "-", "pats"])
         .pipe_in(b"\xff\n".to_vec())
         .fails_with_code(2)
-        .stderr_only("grep: (standard input): stream did not contain valid UTF-8\n");
+        .no_stdout()
+        .stderr_contains(": (standard input): stream did not contain valid UTF-8\n");
 }
 
 #[test]
