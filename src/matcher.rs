@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use crate::{Config, RegexMode};
+use crate::{BinaryMode, Config, RegexMode};
 use memchr::memmem;
 use onig::{RegexOptions, Region, SearchOptions, Syntax, SyntaxBehavior, SyntaxOperator};
 use onig_sys::{
@@ -159,6 +159,14 @@ impl<'a> Matcher<'a> {
             }
             Ok(self.config.invert_match.then(Vec::new))
         }
+    }
+
+    /// Whether `-I` leaves `line` out of the output: it holds an encoding error.
+    /// `-o` still prints the matches, which cannot contain one.
+    pub fn omits_line(&self, line: &[u8]) -> bool {
+        self.config.binary_mode == BinaryMode::WithoutMatch
+            && !self.config.only_matching
+            && self.split_at_invalid_utf8(line).is_some()
     }
 
     /// The runs of valid UTF-8 in `line`, or `None` when it holds no invalid byte.

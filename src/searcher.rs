@@ -674,6 +674,7 @@ impl<'a> Searcher<'a> {
             return Ok(false);
         }
 
+        self.session_after_remaining = self.config.after_context;
         if !self.session_suppress_normal_output() {
             self.session_write_match_with_context(
                 path,
@@ -687,7 +688,6 @@ impl<'a> Searcher<'a> {
             )?;
         }
 
-        self.session_after_remaining = self.config.after_context;
         Ok(true)
     }
 
@@ -699,6 +699,11 @@ impl<'a> Searcher<'a> {
         line: &[u8],
     ) -> io::Result<()> {
         if self.session_after_remaining > 0 {
+            if self.matcher.omits_line(line) {
+                // GNU also ends the trailing context here.
+                self.session_after_remaining = 0;
+                return Ok(());
+            }
             if !self.session_suppress_normal_output() {
                 self.writer.write_line(
                     &LineView {
@@ -753,10 +758,17 @@ impl<'a> Searcher<'a> {
         }
 
         for ctx in context {
+            if self.matcher.omits_line(&ctx.line) {
+                continue;
+            }
             self.writer.write_line(&ctx.view(), path)?;
             self.session_last_printed_line = ctx.line_number;
         }
 
+        if self.matcher.omits_line(view.line) {
+            self.session_after_remaining = 0;
+            return Ok(());
+        }
         self.writer.write_line(view, path)?;
         self.session_last_printed_line = view.line_number;
         Ok(())
