@@ -1969,6 +1969,26 @@ fn binary_files_without_match_skips() {
         .no_stderr();
 }
 
+#[rstest]
+#[case::plain(&[], "x1\nx2\n")]
+#[case::count(&["-c"], "3\n")]
+#[case::max_count(&["-m2"], "x1\n")]
+#[case::only_matching(&["-o"], "x\nx\nx\n")]
+#[case::invert(&["-v"], "a\nb\nc\nd\n")]
+#[case::context(&["-C1"], "x1\na\n--\nx2\n")]
+fn binary_files_without_match_omits_invalid_utf8_lines(
+    #[case] args: &[&str],
+    #[case] expected: &str,
+) {
+    let (_s, mut c) = ucmd();
+    c.env("LC_ALL", "C.UTF-8")
+        .args(&["-I", "x"])
+        .args(args)
+        .pipe_in(&b"x1\na\nx \xff\nb\nc\n\xff\nx2\n\xff\nd\n"[..])
+        .succeeds()
+        .stdout_only(expected);
+}
+
 fn build_tree(scene: &TestScenario) {
     scene.fixtures.mkdir_all("tree");
     scene.fixtures.mkdir_all("tree/sub");
